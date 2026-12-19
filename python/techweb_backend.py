@@ -1,0 +1,1489 @@
+#!/usr/bin/env python3
+"""techweb_backend.py - Core Python 3 backend for Tech-Web (Sailfish OS).
+
+Pure Python 3 standard library + system OpenSSL libcrypto (via ctypes) for
+zero-dependency AES-256-GCM encryption that is 100% wire-compatible with the
+Chrome MV3 companion extension's Web Crypto API.
+
+Capabilities:
+1. Adaptive Hardware, Screen & GPU Profiler (Adreno/Mali/GLES/Vulkan/RAM/DPI)
+2. Lightweight Chromium Ozone-Wayland runtime bootstrap & WebApp/PWA launcher
+3. Local Bookmarks + AES-256-GCM Encrypted Password Vault + Chrome CSV importer
+4. Google Drive appDataFolder E2EE two-way sync (OAuth2 Device Flow)
+5. GitHub Releases tag auto-updater (ihusky02/Tech-Web, SHA-256 verified)
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+import ctypes
+import ctypes.util
+import datetime
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import pyotherside  # type: ignore
+except ImportError:
+    pyotherside = None
+
+GITHUB_REPO = "ihusky02/Tech-Web"
+GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+ALLOWED_DL_PREFIXES = (
+    f"https://github.com/{GITHUB_REPO}/",
+    "https://objects.githubusercontent.com/",
+    "https://release-assets.githubusercontent.com/",
+)
+
+APP_NAME = "harbour-tech-web"
+USER_DATA_DIR = Path.home() / ".local" / "share" / APP_NAME
+ENGINE_DIR = USER_DATA_DIR / "engine"
+ROOTFS_DIR = ENGINE_DIR / "rootfs"
+PROFILES_DIR = USER_DATA_DIR / "profiles"
+RUNTIME_DIR = USER_DATA_DIR / "runtime"
+SYS_APP_DIR = Path(f"/usr/share/{APP_NAME}")
+
+BOOKMARKS_FILE = USER_DATA_DIR / "bookmarks.json"
+VAULT_FILE = USER_DATA_DIR / "vault.enc.json"
+WEBAPPS_FILE = USER_DATA_DIR / "webapps.json"
+GPU_PROFILE_FILE = USER_DATA_DIR / "gpu_profile.json"
+SETTINGS_FILE = USER_DATA_DIR / "settings.json"
+SYNC_CONFIG_FILE = USER_DATA_DIR / "sync_config.json"
+UPDATE_META_FILE = USER_DATA_DIR / "update_check.json"
+CRASH_STATE_FILE = USER_DATA_DIR / "gpu_crash_count"
+APPS_DESKTOP_DIR = Path.home() / ".local" / "share" / "applications"
+
+GDRIVE_SYNC_FILENAME = "techweb-sync-v1.enc"
+PBKDF2_ITERATIONS = 250_000
+
+# In-memory unlocked vault state (master password is NEVER written to disk)
+_VAULT_LOCK = threading.Lock()
+_UNLOCKED_PASSWORD: Optional[str] = None
+_UNLOCKED_PASSWORDS: List[Dict[str, Any]] = []
+_ENGINE_INSTALLING = False
+
+DEFAULT_WEBAPPS: List[Dict[str, Any]] = [
+    {
+        "id": "ytmusic",
+        "name": "YouTube Music",
+        "url": "https://music.youtube.com",
+        "category": "Media",
+        "ua": "mobile",
+        "pinned": True,
+        "badge": "♫",
+        "accent": "#ff2d55",
+    },
+    {
+        "id": "youtube",
+        "name": "YouTube",
+        "url": "https://m.youtube.com",
+        "category": "Media",
+        "ua": "mobile",
+        "pinned": True,
+        "badge": "▶",
+        "accent": "#ff3b30",
+    },
+    {
+        "id": "github",
+        "name": "GitHub",
+        "url": "https://github.com",
+        "category": "Dev",
+        "ua": "mobile",
+        "pinned": True,
+        "badge": "</>",
+        "accent": "#00e5ff",
+    },
+    {
+        "id": "gdrive",
+        "name": "Google Drive",
+        "url": "https://drive.google.com",
+        "category": "Cloud",
+        "ua": "desktop",
+        "pinned": False,
+        "badge": "☁",
+        "accent": "#2979ff",
+    },
+]
+
+DEFAULT_BOOKMARKS: List[Dict[str, Any]] = [
+    {
+        "id": "bm_ddg",
+        "title": "DuckDuckGo",
+        "url": "https://duckduckgo.com",
+        "folder": "Search",
+        "updatedAt": 1700000000,
+    },
+    {
+        "id": "bm_ytm",
+        "title": "YouTube Music",
+        "url": "https://music.youtube.com",
+        "folder": "Media",
+        "updatedAt": 1700000001,
+    },
+    {
+        "id": "bm_sfos",
+        "title": "Sailfish OS Forum",
+        "url": "https://forum.sailfishos.org",
+        "folder": "Sailfish",
+        "updatedAt": 1700000002,
+    },
+    {
+        "id": "bm_gh",
+        "title": "GitHub",
+        "url": "https://github.com",
+        "folder": "Dev",
+        "updatedAt": 1700000003,
+    },
+]
+
+
+def _emit(event: str, payload: Dict[str, Any]) -> None:
+    if pyotherside is not None:
+        try:
+            pyotherside.send(event, payload)
+        except Exception:
+            pass
+
+
+def _ensure_dirs() -> None:
+    USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def _write_json(path: Path, data: Any, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(str(tmp), mode)
+    except OSError:
+        pass
+    tmp.replace(path)
+
+
+def get_system_language() -> str:
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = (os.environ.get(var) or "").strip()
+        if val and val.lower() not in ("c", "posix", "c.utf-8", "c.utf8"):
+            code = re.split(r"[_.\-:@]", val)[0].lower()
+            if len(code) == 2 and code.isalpha():
+                return code
+    try:
+        lc = Path("/etc/locale.conf")
+        if lc.is_file():
+            for line in lc.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith(("LANG=", "LC_MESSAGES=", "LC_ALL=")):
+                    raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    code = re.split(r"[_.\-:@]", raw)[0].lower()
+                    if len(code) == 2 and code.isalpha():
+                        return code
+    except OSError:
+        pass
+    return "en"
+
+
+def _read_version_file(p: Path) -> str:
+    try:
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def get_current_version() -> str:
+    for p in (
+        RUNTIME_DIR / "VERSION",
+        SYS_APP_DIR / "VERSION",
+        Path(__file__).resolve().parent.parent / "VERSION",
+    ):
+        v = _read_version_file(p)
+        if v:
+            return v
+    return "0.1.0"
+
+
+def _parse_ver(v: str) -> Tuple[int, int, int]:
+    s = (v or "").strip().lstrip("vV")
+    nums = [int(x) for x in re.findall(r"\d+", s)[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+def _find_engine_script(filename: str) -> Optional[Path]:
+    for base in (
+        RUNTIME_DIR / "engine",
+        SYS_APP_DIR / "engine",
+        Path(__file__).resolve().parent.parent / "engine",
+    ):
+        cand = base / filename
+        if cand.is_file():
+            return cand
+    return None
+
+
+# ============================================================================
+# 1. Pure-stdlib + libcrypto AES-256-GCM (100% compatible with Chrome WebCrypto)
+# ============================================================================
+
+_LIBCRYPTO: Optional[ctypes.CDLL] = None
+
+
+def _load_libcrypto() -> ctypes.CDLL:
+    global _LIBCRYPTO
+    if _LIBCRYPTO is not None:
+        return _LIBCRYPTO
+    candidates = [
+        "libcrypto.so.1.1",
+        "libcrypto.so.3",
+        "libcrypto.so",
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/lib/libcrypto.46.dylib",
+        "/usr/lib/libcrypto.44.dylib",
+        "/usr/lib/libcrypto.35.dylib",
+    ]
+    if os.uname().sysname != "Darwin":
+        found = ctypes.util.find_library("crypto")
+        if found:
+            candidates.append(found)
+    last_err: Optional[Exception] = None
+    for name in candidates:
+        try:
+            lib = ctypes.CDLL(name)
+            lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            lib.EVP_aes_256_gcm.restype = ctypes.c_void_p
+            lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            lib.EVP_EncryptInit_ex.restype = ctypes.c_int
+            lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p, ctypes.c_int]
+            lib.EVP_EncryptUpdate.restype = ctypes.c_int
+            lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            lib.EVP_EncryptFinal_ex.restype = ctypes.c_int
+            lib.EVP_DecryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            lib.EVP_DecryptInit_ex.restype = ctypes.c_int
+            lib.EVP_DecryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p, ctypes.c_int]
+            lib.EVP_DecryptUpdate.restype = ctypes.c_int
+            lib.EVP_DecryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            lib.EVP_DecryptFinal_ex.restype = ctypes.c_int
+            lib.EVP_CIPHER_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            lib.EVP_CIPHER_CTX_ctrl.restype = ctypes.c_int
+            _LIBCRYPTO = lib
+            return lib
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"OpenSSL libcrypto unavailable: {last_err}")
+
+
+_EVP_CTRL_GCM_SET_IVLEN = 0x9
+_EVP_CTRL_GCM_GET_TAG = 0x10
+_EVP_CTRL_GCM_SET_TAG = 0x11
+
+
+def _derive_key(password: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
+
+
+def encrypt_envelope(obj: Any, master_password: str) -> Dict[str, Any]:
+    """Encrypt JSON-serializable object into a Chrome WebCrypto-compatible AES-256-GCM envelope."""
+    lib = _load_libcrypto()
+    plaintext = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    salt = secrets.token_bytes(16)
+    iv = secrets.token_bytes(12)
+    key = _derive_key(master_password, salt, PBKDF2_ITERATIONS)
+
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise RuntimeError("EVP_CIPHER_CTX_new failed")
+    try:
+        if lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_256_gcm(), None, None, None) != 1:
+            raise RuntimeError("EVP_EncryptInit_ex(cipher) failed")
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_SET_IVLEN, len(iv), None) != 1:
+            raise RuntimeError("EVP_CTRL_GCM_SET_IVLEN failed")
+        if lib.EVP_EncryptInit_ex(ctx, None, None, key, iv) != 1:
+            raise RuntimeError("EVP_EncryptInit_ex(key/iv) failed")
+
+        out_buf = ctypes.create_string_buffer(len(plaintext) + 32)
+        out_len = ctypes.c_int(0)
+        if plaintext:
+            if lib.EVP_EncryptUpdate(ctx, out_buf, ctypes.byref(out_len), plaintext, len(plaintext)) != 1:
+                raise RuntimeError("EVP_EncryptUpdate failed")
+        ct_main = out_buf.raw[: out_len.value]
+
+        fin_buf = ctypes.create_string_buffer(32)
+        fin_len = ctypes.c_int(0)
+        if lib.EVP_EncryptFinal_ex(ctx, fin_buf, ctypes.byref(fin_len)) != 1:
+            raise RuntimeError("EVP_EncryptFinal_ex failed")
+        ct_all = ct_main + fin_buf.raw[: fin_len.value]
+
+        tag_buf = ctypes.create_string_buffer(16)
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_GET_TAG, 16, tag_buf) != 1:
+            raise RuntimeError("EVP_CTRL_GCM_GET_TAG failed")
+        tag = tag_buf.raw[:16]
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+
+    return {
+        "v": 1,
+        "alg": "PBKDF2-SHA256+AES-256-GCM",
+        "iter": PBKDF2_ITERATIONS,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "iv": base64.b64encode(iv).decode("ascii"),
+        "ct": base64.b64encode(ct_all).decode("ascii"),
+        "tag": base64.b64encode(tag).decode("ascii"),
+    }
+
+
+def decrypt_envelope(env: Dict[str, Any], master_password: str) -> Any:
+    """Decrypt AES-256-GCM envelope produced by Tech-Web Python OR Chrome MV3 Web Crypto."""
+    lib = _load_libcrypto()
+    if not isinstance(env, dict) or env.get("v") != 1:
+        raise ValueError("Unsupported encrypted envelope version")
+    iterations = int(env.get("iter") or PBKDF2_ITERATIONS)
+    salt = base64.b64decode(env["salt"])
+    iv = base64.b64decode(env["iv"])
+    ct = base64.b64decode(env["ct"])
+    tag = base64.b64decode(env["tag"])
+    if len(tag) != 16:
+        raise ValueError("Invalid GCM authentication tag length")
+
+    key = _derive_key(master_password, salt, iterations)
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise RuntimeError("EVP_CIPHER_CTX_new failed")
+    try:
+        if lib.EVP_DecryptInit_ex(ctx, lib.EVP_aes_256_gcm(), None, None, None) != 1:
+            raise RuntimeError("EVP_DecryptInit_ex(cipher) failed")
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_SET_IVLEN, len(iv), None) != 1:
+            raise RuntimeError("EVP_CTRL_GCM_SET_IVLEN failed")
+        if lib.EVP_DecryptInit_ex(ctx, None, None, key, iv) != 1:
+            raise RuntimeError("EVP_DecryptInit_ex(key/iv) failed")
+
+        out_buf = ctypes.create_string_buffer(len(ct) + 32)
+        out_len = ctypes.c_int(0)
+        if ct:
+            if lib.EVP_DecryptUpdate(ctx, out_buf, ctypes.byref(out_len), ct, len(ct)) != 1:
+                raise RuntimeError("EVP_DecryptUpdate failed")
+        pt_main = out_buf.raw[: out_len.value]
+
+        tag_buf = ctypes.create_string_buffer(tag, 16)
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_SET_TAG, 16, tag_buf) != 1:
+            raise RuntimeError("EVP_CTRL_GCM_SET_TAG failed")
+
+        fin_buf = ctypes.create_string_buffer(32)
+        fin_len = ctypes.c_int(0)
+        if lib.EVP_DecryptFinal_ex(ctx, fin_buf, ctypes.byref(fin_len)) != 1:
+            raise ValueError("Wrong master password or corrupted vault")
+        plaintext = pt_main + fin_buf.raw[: fin_len.value]
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+
+    return json.loads(plaintext.decode("utf-8"))
+
+
+# ============================================================================
+# 2. Adaptive Hardware, Screen & GPU Profiler
+# ============================================================================
+
+def _read_ram_mb() -> Tuple[int, int]:
+    total_mb = 4096
+    avail_mb = 1500
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                total_mb = int(line.split()[1]) // 1024
+            elif line.startswith("MemAvailable:"):
+                avail_mb = int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return total_mb, avail_mb
+
+
+def _detect_gpu_hardware() -> Dict[str, Any]:
+    gpu_model = "Unknown GPU"
+    driver = "Unknown"
+    has_kgsl = Path("/dev/kgsl-3d0").exists()
+    has_dri_render = Path("/dev/dri/renderD128").exists()
+    has_vulkan = any(Path("/usr/lib64").glob("libvulkan.so*")) if Path("/usr/lib64").is_dir() else False
+    has_hybris = any(Path("/usr/lib64").glob("libhybris*")) or Path("/usr/lib64/libEGL.so.1").exists()
+
+    # Qualcomm Adreno sysfs detection
+    for p in (
+        Path("/sys/class/kgsl/kgsl-3d0/gpu_model"),
+        Path("/sys/devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpu_model"),
+    ):
+        try:
+            if p.is_file():
+                val = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if val:
+                    gpu_model = val
+                    break
+        except OSError:
+            pass
+
+    if gpu_model == "Unknown GPU":
+        if has_kgsl:
+            gpu_model = "Qualcomm Adreno (KGSL)"
+        elif has_dri_render:
+            gpu_model = "Linux DRM/Mesa GPU"
+        else:
+            gpu_model = "Software Renderer"
+
+    if has_kgsl and has_dri_render:
+        driver = "libhybris Wayland-EGL + DRM renderD128"
+    elif has_kgsl:
+        driver = "libhybris Wayland-EGL (KGSL)"
+    elif has_dri_render:
+        driver = "Mesa EGL/GLES (DRM)"
+    elif has_hybris:
+        driver = "libhybris EGL"
+    else:
+        driver = "SwiftShader CPU"
+
+    return {
+        "gpuModel": gpu_model,
+        "driver": driver,
+        "hasKgsl": has_kgsl,
+        "hasDriRender": has_dri_render,
+        "hasVulkan": has_vulkan,
+        "hasHybris": has_hybris,
+    }
+
+
+def _detect_userns() -> bool:
+    try:
+        res = subprocess.run(
+            ["unshare", "-U", "-r", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def probe_hardware_profile(screen_w: int = 1080, screen_h: int = 2340, pixel_ratio: float = 2.5) -> Dict[str, Any]:
+    """Inspect device GPU, drivers, RAM, screen geometry & recommend optimal Chromium profile."""
+    _ensure_dirs()
+    settings = _read_json(SETTINGS_FILE, {})
+    gpu_info = _detect_gpu_hardware()
+    total_mb, avail_mb = _read_ram_mb()
+
+    crash_count = 0
+    try:
+        if CRASH_STATE_FILE.is_file():
+            crash_count = int(CRASH_STATE_FILE.read_text(encoding="utf-8").strip() or "0")
+    except Exception:
+        crash_count = 0
+
+    # Recommended rendering mode based on GPU driver stability & crash telemetry
+    if gpu_info["hasDriRender"] and total_mb >= 3500 and crash_count == 0:
+        recommended = "safe_gles"
+    elif gpu_info["hasKgsl"] and crash_count == 0:
+        recommended = "safe_gles"
+    else:
+        recommended = "software"
+
+    pref_mode = str(settings.get("gpuMode") or "auto")
+    if pref_mode == "auto":
+        effective = recommended
+        if crash_count >= 2:
+            effective = "software"
+    else:
+        effective = pref_mode
+
+    # Compute responsive scale factor suited to screen width & Sailfish pixelRatio
+    sw = max(360, int(screen_w or 1080))
+    sh = max(640, int(screen_h or 2340))
+    pr = float(pixel_ratio or 2.5)
+    auto_scale = round(max(1.25, min(3.0, pr if pr >= 1.25 else (sw / 412.0))), 2)
+    scale_override = settings.get("scaleOverride")
+    scale_factor = float(scale_override) if scale_override else auto_scale
+
+    ram_tier = "low" if total_mb < 3500 else ("balanced" if total_mb < 6000 else "high")
+    has_qt5_compositor = Path("/opt/qt5/bin/qmlscene").is_file()
+
+    profile = {
+        "ok": True,
+        "arch": os.uname().machine,
+        "gpuModel": gpu_info["gpuModel"],
+        "driver": gpu_info["driver"],
+        "hasKgsl": gpu_info["hasKgsl"],
+        "hasDriRender": gpu_info["hasDriRender"],
+        "hasVulkan": gpu_info["hasVulkan"],
+        "hasUserNs": _detect_userns(),
+        "hasQt5Compositor": has_qt5_compositor,
+        "ramTotalMb": total_mb,
+        "ramAvailMb": avail_mb,
+        "ramTier": ram_tier,
+        "screenWidth": sw,
+        "screenHeight": sh,
+        "pixelRatio": round(pr, 2),
+        "autoScaleFactor": auto_scale,
+        "scaleFactor": round(scale_factor, 2),
+        "preferredMode": pref_mode,
+        "recommendedMode": recommended,
+        "effectiveMode": effective,
+        "crashFallbackCount": crash_count,
+        "defaultUa": str(settings.get("defaultUa") or "mobile"),
+    }
+    _write_json(GPU_PROFILE_FILE, profile, mode=0o644)
+    return profile
+
+
+def save_graphics_settings(gpu_mode: str, scale_override: float = 0.0, default_ua: str = "mobile") -> Dict[str, Any]:
+    _ensure_dirs()
+    settings = _read_json(SETTINGS_FILE, {})
+    if gpu_mode in ("auto", "accelerated", "safe_gles", "software"):
+        settings["gpuMode"] = gpu_mode
+    if scale_override and 1.0 <= float(scale_override) <= 3.5:
+        settings["scaleOverride"] = round(float(scale_override), 2)
+    else:
+        settings.pop("scaleOverride", None)
+    if default_ua in ("mobile", "desktop"):
+        settings["defaultUa"] = default_ua
+    _write_json(SETTINGS_FILE, settings, mode=0o644)
+    if CRASH_STATE_FILE.is_file():
+        try:
+            CRASH_STATE_FILE.unlink()
+        except OSError:
+            pass
+    cur = _read_json(GPU_PROFILE_FILE, {})
+    return probe_hardware_profile(
+        int(cur.get("screenWidth") or 1080),
+        int(cur.get("screenHeight") or 2340),
+        float(cur.get("pixelRatio") or 2.5),
+    )
+
+
+# ============================================================================
+# 3. Chromium Runtime Bootstrap & WebApp / Browser Launcher
+# ============================================================================
+
+def get_engine_status() -> Dict[str, Any]:
+    _ensure_dirs()
+    chromium_bin = ROOTFS_DIR / "usr" / "bin" / "chromium"
+    installed = chromium_bin.is_file() and os.access(str(chromium_bin), os.X_OK)
+    version = ""
+    ver_file = ENGINE_DIR / "ENGINE_VERSION"
+    if ver_file.is_file():
+        version = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
+    size_mb = 0
+    if installed:
+        try:
+            st = subprocess.check_output(["du", "-sm", str(ROOTFS_DIR)], text=True, timeout=5)
+            size_mb = int(st.split()[0])
+        except Exception:
+            size_mb = 0
+    return {
+        "installed": installed,
+        "installing": _ENGINE_INSTALLING,
+        "version": version,
+        "sizeMb": size_mb,
+        "hasQt5Compositor": Path("/opt/qt5/bin/qmlscene").is_file(),
+        "rootfsPath": str(ROOTFS_DIR),
+    }
+
+
+def install_engine(force: bool = False) -> Dict[str, Any]:
+    global _ENGINE_INSTALLING
+    if _ENGINE_INSTALLING:
+        return {"ok": False, "error": "Engine installation already running"}
+    script = _find_engine_script("techweb-engine-bootstrap.sh")
+    if not script:
+        return {"ok": False, "error": "Bootstrap script not found"}
+    _ENGINE_INSTALLING = True
+
+    def _worker() -> None:
+        global _ENGINE_INSTALLING
+        try:
+            cmd = ["bash", str(script)]
+            if force:
+                cmd.append("--force")
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            last_lines: List[str] = []
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                last_lines.append(line)
+                if len(last_lines) > 20:
+                    last_lines.pop(0)
+                if line.startswith("STAGE:"):
+                    parts = line.split(":", 2)
+                    stage_key = parts[1] if len(parts) > 1 else "working"
+                    msg = parts[2] if len(parts) > 2 else line
+                    _emit("engineInstallProgress", {"stage": stage_key, "message": msg})
+            rc = proc.wait()
+            st = get_engine_status()
+            if rc == 0 and st["installed"]:
+                _emit("engineInstallFinished", {"ok": True, "version": st["version"], "sizeMb": st["sizeMb"]})
+            else:
+                err_tail = " | ".join(last_lines[-3:]) if last_lines else f"Exit code {rc}"
+                _emit("engineInstallFinished", {"ok": False, "error": err_tail})
+        except Exception as exc:
+            _emit("engineInstallFinished", {"ok": False, "error": str(exc)})
+        finally:
+            _ENGINE_INSTALLING = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"ok": True}
+
+
+def _export_bookmarks_to_chromium() -> None:
+    """Sync Tech-Web bookmarks into Chromium's native Default/Bookmarks JSON file."""
+    bms = list_bookmarks()
+    children = []
+    now_us = str(int((time.time() + 11644473600) * 1_000_000))
+    for idx, bm in enumerate(bms, start=10):
+        children.append({
+            "date_added": now_us,
+            "guid": f"00000000-0000-4000-8000-{idx:012d}",
+            "id": str(idx),
+            "name": str(bm.get("title") or bm.get("url") or "Bookmark"),
+            "type": "url",
+            "url": str(bm.get("url") or "https://duckduckgo.com"),
+        })
+    chrome_bm = {
+        "checksum": "",
+        "roots": {
+            "bookmark_bar": {
+                "children": children,
+                "date_added": now_us,
+                "date_modified": now_us,
+                "guid": "0bc5d13f-2cba-5d74-951f-3f233fe6c908",
+                "id": "1",
+                "name": "Tech-Web Bookmarks",
+                "type": "folder",
+            },
+            "other": {"children": [], "date_added": now_us, "date_modified": "0", "id": "2", "name": "Other", "type": "folder"},
+            "synced": {"children": [], "date_added": now_us, "date_modified": "0", "id": "3", "name": "Mobile", "type": "folder"},
+        },
+        "version": 1,
+    }
+    dst = PROFILES_DIR / "default" / "Default" / "Bookmarks"
+    try:
+        _write_json(dst, chrome_bm, mode=0o600)
+    except Exception:
+        pass
+
+
+def normalize_url(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return "https://duckduckgo.com"
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", s):
+        return s
+    if " " not in s and "." in s:
+        return "https://" + s
+    return "https://duckduckgo.com/?q=" + urllib.parse.quote_plus(s)
+
+
+def launch_url(
+    url: str,
+    webapp_id: str = "",
+    title: str = "Tech-Web",
+    ua_mode: str = "",
+) -> Dict[str, Any]:
+    """Spawn Tech-Web Chromium engine in Browser or isolated WebApp/PWA mode."""
+    st = get_engine_status()
+    if not st["installed"]:
+        return {"ok": False, "errorCode": "engine_not_installed", "error": "Chromium engine is not installed yet."}
+    launcher = _find_engine_script("techweb-launch.sh")
+    if not launcher:
+        return {"ok": False, "errorCode": "launcher_missing", "error": "techweb-launch.sh missing."}
+
+    target = normalize_url(url)
+    if not webapp_id:
+        _export_bookmarks_to_chromium()
+
+    settings = _read_json(SETTINGS_FILE, {})
+    effective_ua = ua_mode if ua_mode in ("mobile", "desktop") else str(settings.get("defaultUa") or "mobile")
+
+    cmd = [
+        "bash",
+        str(launcher),
+        "--url", target,
+        "--title", title or "Tech-Web",
+        "--ua", effective_ua,
+    ]
+    if webapp_id:
+        cmd.extend(["--webapp-id", webapp_id])
+
+    try:
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"ok": True, "url": target}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+# --- WebApps / PWA Registry ---
+
+def _safe_id(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "app").lower()).strip("-")
+    return (slug[:24] or "webapp")
+
+
+def list_webapps() -> List[Dict[str, Any]]:
+    _ensure_dirs()
+    apps = _read_json(WEBAPPS_FILE, None)
+    if not isinstance(apps, list):
+        apps = [dict(a) for a in DEFAULT_WEBAPPS]
+        _write_json(WEBAPPS_FILE, apps, mode=0o644)
+    for app in apps:
+        aid = str(app.get("id") or "")
+        app["hasShortcut"] = (APPS_DESKTOP_DIR / f"techweb-app-{aid}.desktop").is_file()
+    return apps
+
+
+def save_webapp(name: str, url: str, ua: str = "mobile", category: str = "WebApp", pinned: bool = True) -> Dict[str, Any]:
+    clean_name = (name or "").strip()
+    clean_url = normalize_url(url)
+    if not clean_name:
+        return {"ok": False, "error": "WebApp name is required"}
+    apps = list_webapps()
+    base_id = _safe_id(clean_name)
+    existing_ids = {a.get("id") for a in apps}
+    aid = base_id
+    n = 2
+    while aid in existing_ids:
+        aid = f"{base_id}-{n}"
+        n += 1
+    entry = {
+        "id": aid,
+        "name": clean_name,
+        "url": clean_url,
+        "category": (category or "WebApp").strip(),
+        "ua": "desktop" if ua == "desktop" else "mobile",
+        "pinned": bool(pinned),
+        "badge": clean_name[:2].upper(),
+        "accent": "#00e5ff",
+    }
+    apps.insert(0, entry)
+    _write_json(WEBAPPS_FILE, apps, mode=0o644)
+    return {"ok": True, "app": entry}
+
+
+def delete_webapp(webapp_id: str) -> Dict[str, Any]:
+    apps = list_webapps()
+    new_apps = [a for a in apps if a.get("id") != webapp_id]
+    _write_json(WEBAPPS_FILE, new_apps, mode=0o644)
+    remove_webapp_shortcut(webapp_id)
+    return {"ok": True}
+
+
+def create_webapp_shortcut(webapp_id: str) -> Dict[str, Any]:
+    """Create a Sailfish OS App Grid .desktop launcher for a WebApp (e.g. YouTube Music)."""
+    apps = list_webapps()
+    target = next((a for a in apps if a.get("id") == webapp_id), None)
+    if not target:
+        return {"ok": False, "error": "WebApp not found"}
+    launcher = _find_engine_script("techweb-launch.sh")
+    if not launcher:
+        return {"ok": False, "error": "techweb-launch.sh missing"}
+    APPS_DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
+    desktop_path = APPS_DESKTOP_DIR / f"techweb-app-{webapp_id}.desktop"
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={target['name']}\n"
+        f"Comment=Tech-Web App ({target['url']})\n"
+        "Icon=harbour-tech-web\n"
+        f"Exec=/bin/bash \"{launcher}\" --webapp-id \"{webapp_id}\" --title \"{target['name']}\" --ua \"{target.get('ua', 'mobile')}\" --url \"{target['url']}\"\n"
+        "Categories=Network;WebBrowser;\n\n"
+        "[X-Sailjail]\n"
+        "Sandboxing=Disabled\n"
+    )
+    desktop_path.write_text(content, encoding="utf-8")
+    try:
+        os.chmod(str(desktop_path), 0o644)
+    except OSError:
+        pass
+    return {"ok": True, "path": str(desktop_path)}
+
+
+def remove_webapp_shortcut(webapp_id: str) -> Dict[str, Any]:
+    desktop_path = APPS_DESKTOP_DIR / f"techweb-app-{webapp_id}.desktop"
+    if desktop_path.is_file():
+        try:
+            desktop_path.unlink()
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+# ============================================================================
+# 4. Bookmarks & E2EE Password Vault (+ Chrome CSV Import)
+# ============================================================================
+
+def list_bookmarks() -> List[Dict[str, Any]]:
+    _ensure_dirs()
+    bms = _read_json(BOOKMARKS_FILE, None)
+    if not isinstance(bms, list):
+        bms = [dict(b) for b in DEFAULT_BOOKMARKS]
+        _write_json(BOOKMARKS_FILE, bms, mode=0o600)
+    return [b for b in bms if not b.get("deleted")]
+
+
+def _load_all_bookmarks_raw() -> List[Dict[str, Any]]:
+    _ensure_dirs()
+    bms = _read_json(BOOKMARKS_FILE, None)
+    if not isinstance(bms, list):
+        bms = [dict(b) for b in DEFAULT_BOOKMARKS]
+        _write_json(BOOKMARKS_FILE, bms, mode=0o600)
+    return bms
+
+
+def add_bookmark(title: str, url: str, folder: str = "Bookmarks") -> Dict[str, Any]:
+    clean_url = normalize_url(url)
+    clean_title = (title or "").strip() or clean_url
+    bms = _load_all_bookmarks_raw()
+    now = int(time.time())
+    for bm in bms:
+        if bm.get("url") == clean_url:
+            bm["title"] = clean_title
+            bm["folder"] = (folder or "Bookmarks").strip()
+            bm["deleted"] = False
+            bm["updatedAt"] = now
+            _write_json(BOOKMARKS_FILE, bms, mode=0o600)
+            return {"ok": True, "bookmark": bm}
+    entry = {
+        "id": "bm_" + secrets.token_hex(6),
+        "title": clean_title,
+        "url": clean_url,
+        "folder": (folder or "Bookmarks").strip(),
+        "updatedAt": now,
+    }
+    bms.insert(0, entry)
+    _write_json(BOOKMARKS_FILE, bms, mode=0o600)
+    return {"ok": True, "bookmark": entry}
+
+
+def delete_bookmark(bm_id: str) -> Dict[str, Any]:
+    bms = _load_all_bookmarks_raw()
+    now = int(time.time())
+    for bm in bms:
+        if bm.get("id") == bm_id:
+            bm["deleted"] = True
+            bm["updatedAt"] = now
+    _write_json(BOOKMARKS_FILE, bms, mode=0o600)
+    return {"ok": True}
+
+
+def vault_status() -> Dict[str, Any]:
+    _ensure_dirs()
+    with _VAULT_LOCK:
+        return {
+            "exists": VAULT_FILE.is_file(),
+            "unlocked": _UNLOCKED_PASSWORD is not None,
+            "count": len([p for p in _UNLOCKED_PASSWORDS if not p.get("deleted")]) if _UNLOCKED_PASSWORD is not None else 0,
+        }
+
+
+def _persist_vault_locked() -> None:
+    assert _UNLOCKED_PASSWORD is not None
+    env = encrypt_envelope({"passwords": _UNLOCKED_PASSWORDS, "updatedAt": int(time.time())}, _UNLOCKED_PASSWORD)
+    _write_json(VAULT_FILE, env, mode=0o600)
+
+
+def unlock_vault(master_password: str) -> Dict[str, Any]:
+    global _UNLOCKED_PASSWORD, _UNLOCKED_PASSWORDS
+    pw = (master_password or "")
+    if len(pw) < 4:
+        return {"ok": False, "error": "Master password must be at least 4 characters"}
+    _ensure_dirs()
+    with _VAULT_LOCK:
+        if VAULT_FILE.is_file():
+            try:
+                env = _read_json(VAULT_FILE, {})
+                data = decrypt_envelope(env, pw)
+                _UNLOCKED_PASSWORD = pw
+                _UNLOCKED_PASSWORDS = list(data.get("passwords") or [])
+                return {"ok": True, "created": False, "count": len([p for p in _UNLOCKED_PASSWORDS if not p.get("deleted")])}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        else:
+            _UNLOCKED_PASSWORD = pw
+            _UNLOCKED_PASSWORDS = []
+            _persist_vault_locked()
+            return {"ok": True, "created": True, "count": 0}
+
+
+def lock_vault() -> Dict[str, Any]:
+    global _UNLOCKED_PASSWORD, _UNLOCKED_PASSWORDS
+    with _VAULT_LOCK:
+        _UNLOCKED_PASSWORD = None
+        _UNLOCKED_PASSWORDS = []
+    return {"ok": True}
+
+
+def list_passwords(query: str = "") -> Dict[str, Any]:
+    with _VAULT_LOCK:
+        if _UNLOCKED_PASSWORD is None:
+            return {"ok": False, "locked": True, "items": []}
+        q = (query or "").strip().lower()
+        items = []
+        for p in _UNLOCKED_PASSWORDS:
+            if p.get("deleted"):
+                continue
+            if q and q not in (p.get("name", "").lower() + " " + p.get("url", "").lower() + " " + p.get("username", "").lower()):
+                continue
+            items.append(dict(p))
+        items.sort(key=lambda x: (x.get("name") or x.get("url") or "").lower())
+        return {"ok": True, "locked": False, "items": items}
+
+
+def add_password(name: str, url: str, username: str, password: str, note: str = "") -> Dict[str, Any]:
+    with _VAULT_LOCK:
+        if _UNLOCKED_PASSWORD is None:
+            return {"ok": False, "error": "Vault is locked"}
+        clean_url = normalize_url(url) if (url or "").strip() else ""
+        clean_name = (name or "").strip() or clean_url or "Login"
+        entry = {
+            "id": "pw_" + secrets.token_hex(6),
+            "name": clean_name,
+            "url": clean_url,
+            "username": (username or "").strip(),
+            "password": password or "",
+            "note": (note or "").strip(),
+            "updatedAt": int(time.time()),
+        }
+        _UNLOCKED_PASSWORDS.append(entry)
+        _persist_vault_locked()
+        return {"ok": True, "entry": entry}
+
+
+def delete_password(pw_id: str) -> Dict[str, Any]:
+    with _VAULT_LOCK:
+        if _UNLOCKED_PASSWORD is None:
+            return {"ok": False, "error": "Vault is locked"}
+        now = int(time.time())
+        for p in _UNLOCKED_PASSWORDS:
+            if p.get("id") == pw_id:
+                p["deleted"] = True
+                p["updatedAt"] = now
+        _persist_vault_locked()
+        return {"ok": True}
+
+
+def import_chrome_passwords_csv(csv_path_or_content: str) -> Dict[str, Any]:
+    """Import passwords exported from Google Chrome (CSV columns: name,url,username,password,note)."""
+    with _VAULT_LOCK:
+        if _UNLOCKED_PASSWORD is None:
+            return {"ok": False, "error": "Unlock vault first before importing CSV"}
+        raw = (csv_path_or_content or "").strip()
+        if raw.startswith("file://"):
+            raw = raw[7:]
+        text = ""
+        if raw and "\n" not in raw and Path(raw).is_file():
+            text = Path(raw).read_text(encoding="utf-8-sig", errors="replace")
+        else:
+            text = raw
+        if not text:
+            return {"ok": False, "error": "Empty CSV input"}
+
+        reader = csv.DictReader(io.StringIO(text))
+        existing_keys = {
+            (p.get("url", ""), p.get("username", ""))
+            for p in _UNLOCKED_PASSWORDS
+            if not p.get("deleted")
+        }
+        added = 0
+        now = int(time.time())
+        for row in reader:
+            url = (row.get("url") or row.get("URL") or "").strip()
+            user = (row.get("username") or row.get("Username") or "").strip()
+            pw = (row.get("password") or row.get("Password") or "").strip()
+            name = (row.get("name") or row.get("Name") or url or "Login").strip()
+            note = (row.get("note") or row.get("Note") or "").strip()
+            if not pw and not user:
+                continue
+            key = (url, user)
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
+            _UNLOCKED_PASSWORDS.append({
+                "id": "pw_" + secrets.token_hex(6),
+                "name": name,
+                "url": url,
+                "username": user,
+                "password": pw,
+                "note": note,
+                "updatedAt": now,
+            })
+            added += 1
+        if added > 0:
+            _persist_vault_locked()
+        return {"ok": True, "imported": added}
+
+
+# ============================================================================
+# 5. Google Drive E2EE Sync (OAuth2 Device Flow + appDataFolder)
+# ============================================================================
+
+def get_sync_status() -> Dict[str, Any]:
+    _ensure_dirs()
+    cfg = _read_json(SYNC_CONFIG_FILE, {})
+    return {
+        "configured": bool(cfg.get("clientId")),
+        "connected": bool(cfg.get("refreshToken")),
+        "clientId": str(cfg.get("clientId") or ""),
+        "lastSyncAt": int(cfg.get("lastSyncAt") or 0),
+        "lastSyncText": str(cfg.get("lastSyncText") or ""),
+    }
+
+
+def save_sync_config(client_id: str, client_secret: str = "") -> Dict[str, Any]:
+    _ensure_dirs()
+    cfg = _read_json(SYNC_CONFIG_FILE, {})
+    cfg["clientId"] = (client_id or "").strip()
+    if client_secret is not None:
+        cfg["clientSecret"] = client_secret.strip()
+    _write_json(SYNC_CONFIG_FILE, cfg, mode=0o600)
+    return get_sync_status()
+
+
+def disconnect_google_sync() -> Dict[str, Any]:
+    cfg = _read_json(SYNC_CONFIG_FILE, {})
+    for k in ("accessToken", "refreshToken", "tokenExpiresAt", "deviceCode"):
+        cfg.pop(k, None)
+    _write_json(SYNC_CONFIG_FILE, cfg, mode=0o600)
+    return get_sync_status()
+
+
+def start_google_device_auth() -> Dict[str, Any]:
+    """Start Google OAuth2 Device Code flow for drive.appdata (no redirect URI needed)."""
+    cfg = _read_json(SYNC_CONFIG_FILE, {})
+    client_id = str(cfg.get("clientId") or "").strip()
+    if not client_id:
+        return {"ok": False, "error": "Enter your Google OAuth Client ID first"}
+    body = urllib.parse.urlencode({
+        "client_id": client_id,
+        "scope": "https://www.googleapis.com/auth/drive.appdata",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/device/code",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cfg["deviceCode"] = data.get("device_code", "")
+        _write_json(SYNC_CONFIG_FILE, cfg, mode=0o600)
+        return {
+            "ok": True,
+            "userCode": data.get("user_code", ""),
+            "verificationUrl": data.get("verification_url", "https://www.google.com/device"),
+            "expiresIn": int(data.get("expires_in", 1800)),
+        }
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")[:240]
+        return {"ok": False, "error": f"Google OAuth HTTP {exc.code}: {err_body}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def poll_google_device_auth() -> Dict[str, Any]:
+    cfg = _read_json(SYNC_CONFIG_FILE, {})
+    client_id = str(cfg.get("clientId") or "").strip()
+    client_secret = str(cfg.get("clientSecret") or "").strip()
+    device_code = str(cfg.get("deviceCode") or "").strip()
+    if not client_id or not device_code:
+        return {"ok": False, "error": "Start sign-in first"}
+    params = {
+        "client_id": client_id,
+        "device_code": device_code,
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+    }
+    if client_secret:
+        params["client_secret"] = client_secret
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=urllib.parse.urlencode(params).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cfg["accessToken"] = data.get("access_token", "")
+        if data.get("refresh_token"):
+            cfg["refreshToken"] = data["refresh_token"]
+        cfg["tokenExpiresAt"] = int(time.time()) + int(data.get("expires_in", 3600)) - 60
+        cfg.pop("deviceCode", None)
+        _write_json(SYNC_CONFIG_FILE, cfg, mode=0o600)
+        return {"ok": True, "connected": True}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")
+        if "authorization_pending" in err_body:
+            return {"ok": False, "pending": True, "error": "Waiting for approval in browser..."}
+        return {"ok": False, "error": f"OAuth HTTP {exc.code}: {err_body[:200]}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _get_valid_access_token(cfg: Dict[str, Any]) -> str:
+    if cfg.get("accessToken") and time.time() < float(cfg.get("tokenExpiresAt") or 0):
+        return str(cfg["accessToken"])
+    refresh = str(cfg.get("refreshToken") or "")
+    client_id = str(cfg.get("clientId") or "")
+    if not refresh or not client_id:
+        raise ValueError("Google Drive sync is not connected")
+    params = {
+        "client_id": client_id,
+        "refresh_token": refresh,
+        "grant_type": "refresh_token",
+    }
+    if cfg.get("clientSecret"):
+        params["client_secret"] = str(cfg["clientSecret"])
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=urllib.parse.urlencode(params).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    cfg["accessToken"] = data["access_token"]
+    cfg["tokenExpiresAt"] = int(time.time()) + int(data.get("expires_in", 3600)) - 60
+    _write_json(SYNC_CONFIG_FILE, cfg, mode=0o600)
+    return str(cfg["accessToken"])
+
+
+def merge_records_by_id(local_items: List[Dict[str, Any]], remote_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Last-write-wins merge by id (and URL dedupe for bookmarks) preserving tombstones."""
+    merged: Dict[str, Dict[str, Any]] = {}
+    for item in (local_items or []) + (remote_items or []):
+        iid = str(item.get("id") or "")
+        if not iid:
+            continue
+        prev = merged.get(iid)
+        if prev is None or int(item.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
+            merged[iid] = dict(item)
+    return list(merged.values())
+
+
+def sync_now_gdrive() -> Dict[str, Any]:
+    """Perform end-to-end encrypted two-way merge of bookmarks + passwords with Google Drive appDataFolder."""
+    with _VAULT_LOCK:
+        if _UNLOCKED_PASSWORD is None:
+            return {"ok": False, "error": "Unlock your Tech-Web Vault first (master password is used for E2EE sync)"}
+        master_pw = _UNLOCKED_PASSWORD
+
+    cfg = _read_json(SYNC_CONFIG_FILE, {})
+    try:
+        token = _get_valid_access_token(cfg)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Locate existing encrypted sync file in Google Drive appDataFolder
+        q = urllib.parse.quote(f"name='{GDRIVE_SYNC_FILENAME}' and trashed=false")
+        list_url = f"https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q={q}&fields=files(id,modifiedTime)"
+        with urllib.request.urlopen(urllib.request.Request(list_url, headers=headers), timeout=15) as resp:
+            files = json.loads(resp.read().decode("utf-8")).get("files") or []
+
+        remote_file_id = files[0]["id"] if files else ""
+        remote_bms: List[Dict[str, Any]] = []
+        remote_pws: List[Dict[str, Any]] = []
+
+        if remote_file_id:
+            dl_url = f"https://www.googleapis.com/drive/v3/files/{remote_file_id}?alt=media"
+            with urllib.request.urlopen(urllib.request.Request(dl_url, headers=headers), timeout=20) as resp:
+                remote_env = json.loads(resp.read().decode("utf-8"))
+            remote_plain = decrypt_envelope(remote_env, master_pw)
+            remote_bms = list(remote_plain.get("bookmarks") or [])
+            remote_pws = list(remote_plain.get("passwords") or [])
+
+        # 2. Merge local & remote bookmarks + passwords
+        merged_bms = merge_records_by_id(_load_all_bookmarks_raw(), remote_bms)
+        _write_json(BOOKMARKS_FILE, merged_bms, mode=0o600)
+
+        with _VAULT_LOCK:
+            global _UNLOCKED_PASSWORDS
+            _UNLOCKED_PASSWORDS = merge_records_by_id(_UNLOCKED_PASSWORDS, remote_pws)
+            _persist_vault_locked()
+            merged_pws = list(_UNLOCKED_PASSWORDS)
+
+        # 3. Encrypt & upload merged snapshot to Google Drive appDataFolder
+        payload = {
+            "schema": 1,
+            "updatedAt": int(time.time()),
+            "bookmarks": merged_bms,
+            "passwords": merged_pws,
+        }
+        enc_bytes = json.dumps(encrypt_envelope(payload, master_pw), separators=(",", ":")).encode("utf-8")
+
+        if remote_file_id:
+            up_url = f"https://www.googleapis.com/upload/drive/v3/files/{remote_file_id}?uploadType=media"
+            up_req = urllib.request.Request(
+                up_url,
+                data=enc_bytes,
+                method="PATCH",
+                headers={**headers, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(up_req, timeout=20):
+                pass
+        else:
+            boundary = "techweb_" + secrets.token_hex(8)
+            meta = json.dumps({"name": GDRIVE_SYNC_FILENAME, "parents": ["appDataFolder"]}).encode("utf-8")
+            body = (
+                f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
+                + meta
+                + f"\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n".encode("utf-8")
+                + enc_bytes
+                + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            )
+            up_req = urllib.request.Request(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+                data=body,
+                method="POST",
+                headers={**headers, "Content-Type": f"multipart/related; boundary={boundary}"},
+            )
+            with urllib.request.urlopen(up_req, timeout=20):
+                pass
+
+        now_ts = int(time.time())
+        now_txt = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        cfg["lastSyncAt"] = now_ts
+        cfg["lastSyncText"] = now_txt
+        _write_json(SYNC_CONFIG_FILE, cfg, mode=0o600)
+        _export_bookmarks_to_chromium()
+
+        return {
+            "ok": True,
+            "bookmarksCount": len([b for b in merged_bms if not b.get("deleted")]),
+            "passwordsCount": len([p for p in merged_pws if not p.get("deleted")]),
+            "lastSyncText": now_txt,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+# ============================================================================
+# 6. Built-in GitHub Releases Tag Auto-Updater (ihusky02/Tech-Web)
+# ============================================================================
+
+def _should_auto_check() -> bool:
+    try:
+        if UPDATE_META_FILE.is_file():
+            data = json.loads(UPDATE_META_FILE.read_text(encoding="utf-8"))
+            if (time.time() - float(data.get("lastCheck", 0))) < 86400:
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _save_check_timestamp(latest_tag: str = "") -> None:
+    try:
+        USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        UPDATE_META_FILE.write_text(
+            json.dumps({"lastCheck": time.time(), "latestTag": latest_tag}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def check_update(force: bool = True) -> None:
+    if not force and not _should_auto_check():
+        return
+
+    def _worker() -> None:
+        cur = get_current_version()
+        try:
+            req = urllib.request.Request(
+                GITHUB_API_LATEST,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"Tech-Web/{cur}",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+            tag = str(data.get("tag_name") or "").strip()
+            notes = str(data.get("body") or "").strip()[:1200]
+            html_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases")
+            dl_url = ""
+            sha_url = ""
+            for asset in data.get("assets") or []:
+                name = str(asset.get("name") or "")
+                url = str(asset.get("browser_download_url") or "")
+                if name.endswith(".tar.gz") and "Tech-Web" in name:
+                    dl_url = url
+                elif name.endswith(".tar.gz.sha256") and "Tech-Web" in name:
+                    sha_url = url
+
+            _save_check_timestamp(tag)
+            has_upd = bool(tag) and (_parse_ver(tag) > _parse_ver(cur))
+            _emit("updateCheckFinished", {
+                "ok": True,
+                "hasUpdate": has_upd,
+                "currentVersion": cur,
+                "latestVersion": tag.lstrip("vV") if tag else cur,
+                "tag": tag,
+                "notes": notes,
+                "downloadUrl": dl_url,
+                "sha256Url": sha_url,
+                "htmlUrl": html_url,
+                "error": "",
+            })
+        except urllib.error.HTTPError as exc:
+            _emit("updateCheckFinished", {
+                "ok": False,
+                "hasUpdate": False,
+                "currentVersion": cur,
+                "latestVersion": cur,
+                "tag": "",
+                "notes": "",
+                "downloadUrl": "",
+                "sha256Url": "",
+                "htmlUrl": f"https://github.com/{GITHUB_REPO}/releases",
+                "error": f"GitHub HTTP {exc.code}",
+            })
+        except Exception as exc:
+            _emit("updateCheckFinished", {
+                "ok": False,
+                "hasUpdate": False,
+                "currentVersion": cur,
+                "latestVersion": cur,
+                "tag": "",
+                "notes": "",
+                "downloadUrl": "",
+                "sha256Url": "",
+                "htmlUrl": f"https://github.com/{GITHUB_REPO}/releases",
+                "error": str(exc),
+            })
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _download_streaming(url: str, dst: Path, max_bytes: int = 25 * 1024 * 1024) -> str:
+    if not any(url.startswith(p) for p in ALLOWED_DL_PREFIXES):
+        raise ValueError("Refused untrusted update download URL")
+    h = hashlib.sha256()
+    total = 0
+    req = urllib.request.Request(url, headers={"User-Agent": f"Tech-Web/{get_current_version()}"})
+    with urllib.request.urlopen(req, timeout=30) as resp, dst.open("wb") as out:
+        while True:
+            chunk = resp.read(32768)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Update archive exceeds safety size limit")
+            h.update(chunk)
+            out.write(chunk)
+    return h.hexdigest()
+
+
+def install_update(download_url: str, sha256_url: str = "", target_version: str = "") -> None:
+    def _worker() -> None:
+        tmp_dir = USER_DATA_DIR / ".update_tmp"
+        try:
+            _emit("updateInstallProgress", {"stageKey": "downloading"})
+            if tmp_dir.exists():
+                shutil.rmtree(str(tmp_dir), ignore_errors=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+
+            tar_path = tmp_dir / "update.tar.gz"
+            actual_sha = _download_streaming(download_url, tar_path)
+
+            if sha256_url:
+                _emit("updateInstallProgress", {"stageKey": "verifying"})
+                sha_path = tmp_dir / "update.sha256"
+                _download_streaming(sha256_url, sha_path, max_bytes=4096)
+                expected_sha = sha_path.read_text(encoding="utf-8", errors="ignore").strip().split()[0].lower()
+                if len(expected_sha) == 64 and actual_sha.lower() != expected_sha:
+                    raise ValueError("SHA-256 checksum mismatch!")
+
+            _emit("updateInstallProgress", {"stageKey": "extracting"})
+            extract_dir = tmp_dir / "extracted"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(str(tar_path), "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.islnk() or member.issym() or member.isdev():
+                        continue
+                    norm = os.path.normpath(member.name)
+                    if norm.startswith("..") or os.path.isabs(norm):
+                        raise ValueError(f"Unsafe archive entry: {member.name}")
+                    tf.extract(member, path=str(extract_dir))
+
+            src_root = extract_dir
+            if not (src_root / "qml").is_dir():
+                subdirs = [d for d in extract_dir.iterdir() if d.is_dir() and (d / "qml").is_dir()]
+                if not subdirs:
+                    raise ValueError("Invalid update archive: missing qml/ directory")
+                src_root = subdirs[0]
+
+            staging = USER_DATA_DIR / "runtime.new"
+            backup = USER_DATA_DIR / "runtime.old"
+            if staging.exists():
+                shutil.rmtree(str(staging), ignore_errors=True)
+            staging.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(str(src_root / "qml"), str(staging / "qml"))
+            if (src_root / "python").is_dir():
+                shutil.copytree(str(src_root / "python"), str(staging / "python"))
+            if (src_root / "engine").is_dir():
+                shutil.copytree(str(src_root / "engine"), str(staging / "engine"))
+                for sh in (staging / "engine").glob("*.sh"):
+                    try:
+                        os.chmod(str(sh), 0o755)
+                    except OSError:
+                        pass
+            ver_txt = _read_version_file(src_root / "VERSION") or target_version.lstrip("vV") or get_current_version()
+            (staging / "VERSION").write_text(ver_txt + "\n", encoding="utf-8")
+
+            if backup.exists():
+                shutil.rmtree(str(backup), ignore_errors=True)
+            if RUNTIME_DIR.exists():
+                RUNTIME_DIR.rename(backup)
+            staging.rename(RUNTIME_DIR)
+            if backup.exists():
+                shutil.rmtree(str(backup), ignore_errors=True)
+            shutil.rmtree(str(tmp_dir), ignore_errors=True)
+
+            _emit("updateInstallFinished", {"ok": True, "installedVersion": ver_txt, "error": ""})
+        except Exception as exc:
+            shutil.rmtree(str(tmp_dir), ignore_errors=True)
+            _emit("updateInstallFinished", {"ok": False, "installedVersion": get_current_version(), "error": str(exc)})
+
+    threading.Thread(target=_worker, daemon=True).start()

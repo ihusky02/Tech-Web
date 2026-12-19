@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Tech-Web
+Comment=Adaptive Chromium Browser & WebApp Engine for Sailfish OS
+Icon=harbour-tech-web
+Exec=sailfish-qml harbour-tech-web
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+
+[X-Sailjail]
+Sandboxing=Disabled
+OrganizationName=org.techweb
+ApplicationName=TechWeb

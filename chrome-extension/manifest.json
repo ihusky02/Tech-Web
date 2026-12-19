@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Tech-Web Sync Companion",
+  "version": "0.1.0",
+  "description": "Lightweight end-to-end encrypted bookmarks & password vault sync between Google Chrome and Tech-Web on Sailfish OS via Google Drive appDataFolder.",
+  "icons": {
+    "86": "icon-86.png",
+    "128": "icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Tech-Web Sync"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "bookmarks",
+    "identity",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://www.googleapis.com/*"
+  ],
+  "oauth2": {
+    "client_id": "REPLACE_WITH_YOUR_CHROME_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+    "scopes": [
+      "https://www.googleapis.com/auth/drive.appdata"
+    ]
+  }
+}

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Tech-Web Sync</title>
+  <style>
+    body { width: 320px; margin: 0; padding: 14px; font-family: system-ui, sans-serif; background: #0b1220; color: #e6f1ff; }
+    h2 { margin: 0 0 4px; font-size: 16px; color: #00e5ff; display: flex; align-items: center; gap: 8px; }
+    p { margin: 0 0 10px; font-size: 12px; color: #90a4c4; line-height: 1.4; }
+    input[type="password"], input[type="file"] { width: 100%; box-sizing: border-box; padding: 8px; margin-bottom: 8px; border-radius: 6px; border: 1px solid #243652; background: #131f35; color: #fff; font-size: 12px; }
+    button { width: 100%; padding: 9px; margin-bottom: 8px; border: none; border-radius: 6px; background: linear-gradient(135deg, #00bcd4, #2979ff); color: #fff; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button.secondary { background: #1a2a45; border: 1px solid #2c4368; }
+    #status { font-size: 12px; color: #1de9b6; min-height: 16px; margin-top: 4px; word-break: break-word; }
+    .box { padding: 10px; border-radius: 8px; background: #101a2e; border: 1px solid #1e3150; margin-bottom: 10px; }
+    label { display: block; font-size: 11px; color: #8ba3c7; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <h2>&lt;/&gt; Tech-Web Sync</h2>
+  <p>End-to-end encrypted Google Drive sync (AES-256-GCM) with Tech-Web on Sailfish OS.</p>
+
+  <div class="box">
+    <label for="masterPw">Master Password (shared with Tech-Web)</label>
+    <input id="masterPw" type="password" placeholder="Enter master password" />
+    <button id="unlockBtn" class="secondary">Unlock Session</button>
+    <button id="syncBtn">Sign in &amp; Sync Now</button>
+  </div>
+
+  <div class="box">
+    <label for="csvFile">Import Chrome Passwords CSV into E2EE Vault</label>
+    <input id="csvFile" type="file" accept=".csv,text/csv" />
+    <button id="importBtn" class="secondary">Import CSV &amp; Sync</button>
+  </div>
+
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
