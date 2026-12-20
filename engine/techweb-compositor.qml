@@ -118,8 +118,6 @@ WaylandCompositor {
                 compositor.activeFieldPlaceholder = res.placeholder || ""
                 compositor.activeFieldIsPassword = !!res.isPassword
                 compositor.webInputOpen = true
-                pageTextInput.text = ""
-                pageTextInput.forceActiveFocus()
             }
             compositor.lastWebInputFocused = nowFocused
         })
@@ -178,8 +176,9 @@ WaylandCompositor {
             readonly property int navBarHeight: compositor.isWebApp
                 ? (compositor.webAppBarCollapsed ? 0 : Math.round(42 * s))
                 : Math.round(56 * s)
-            readonly property int inputDockHeight: (compositor.addressSheetOpen || compositor.webInputOpen)
-                ? Math.round(62 * s) : 0
+            readonly property int inputDockHeight: compositor.addressSheetOpen
+                ? Math.round(62 * s)
+                : (compositor.webInputOpen ? Math.round(44 * s) : 0)
             readonly property int keyboardHeight: touchKeyboard.visible ? touchKeyboard.height : 0
             readonly property int viewportHeight: Math.max(
                 Math.round(240 * s),
@@ -641,14 +640,14 @@ WaylandCompositor {
                 }
             }
 
-            // 5. Web-Page Typing Dock (sends text + Enter + Backspace cleanly into ANY web form / search box!)
+            // 5. Live Web-Page Keyboard Toolbar (types directly into focused web input without stealing focus!)
             Rectangle {
                 id: webInputDock
                 z: 60
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: touchKeyboard.visible ? touchKeyboard.top : parent.bottom
-                height: 62 * hostWin.s
+                height: 44 * hostWin.s
                 color: "#0e1729"
                 visible: compositor.webInputOpen
 
@@ -662,14 +661,17 @@ WaylandCompositor {
 
                 Row {
                     anchors.fill: parent
-                    anchors.margins: 7 * hostWin.s
+                    anchors.leftMargin: 8 * hostWin.s
+                    anchors.rightMargin: 8 * hostWin.s
+                    anchors.topMargin: 5 * hostWin.s
+                    anchors.bottomMargin: 5 * hostWin.s
                     spacing: 6 * hostWin.s
 
-                    // Close keyboard
+                    // Hide keyboard
                     Rectangle {
                         width: 40 * hostWin.s
                         height: parent.height
-                        radius: 12 * hostWin.s
+                        radius: 10 * hostWin.s
                         color: "#1b2b47"
                         Text {
                             anchors.centerIn: parent
@@ -683,110 +685,53 @@ WaylandCompositor {
                         }
                     }
 
-                    // Backspace on web page
+                    // Active field indicator (live typing directly on page)
+                    Text {
+                        width: parent.width - 146 * hostWin.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: (compositor.activeFieldIsPassword ? "🔒 " : "⌨ ")
+                              + (compositor.activeFieldPlaceholder.length > 0
+                                 ? compositor.activeFieldPlaceholder
+                                 : "Wpisywanie na żywo")
+                        color: "#9db8de"
+                        font.pixelSize: 13 * hostWin.s
+                        elide: Text.ElideRight
+                    }
+
+                    // Jump to next input field (Tab)
                     Rectangle {
-                        width: 40 * hostWin.s
+                        width: 44 * hostWin.s
                         height: parent.height
-                        radius: 12 * hostWin.s
+                        radius: 10 * hostWin.s
                         color: "#1b2b47"
                         Text {
                             anchors.centerIn: parent
-                            text: "⌫"
+                            text: "⇥"
                             color: "#cfe4ff"
                             font.pixelSize: 16 * hostWin.s
                         }
                         MouseArea {
                             anchors.fill: parent
-                            onClicked: compositor.bridgeRequest("POST", "/key", { "key": "Backspace" }, null)
+                            onClicked: compositor.bridgeRequest("POST", "/key", { "key": "Tab" }, null)
                         }
                     }
 
-                    // Text preview box
-                    Rectangle {
-                        width: parent.width - 196 * hostWin.s
-                        height: parent.height
-                        radius: 22 * hostWin.s
-                        color: "#172640"
-                        border.color: "#2b4673"
-                        border.width: Math.max(1, Math.round(hostWin.s * 0.5))
-
-                        TextInput {
-                            id: pageTextInput
-                            anchors.fill: parent
-                            anchors.leftMargin: 12 * hostWin.s
-                            anchors.rightMargin: 12 * hostWin.s
-                            verticalAlignment: TextInput.AlignVCenter
-                            color: "#ffffff"
-                            font.pixelSize: 15 * hostWin.s
-                            echoMode: compositor.activeFieldIsPassword ? TextInput.Password : TextInput.Normal
-                            clip: true
-                            onAccepted: {
-                                var txt = text
-                                text = ""
-                                compositor.bridgeRequest("POST", "/text", { "text": txt, "enter": true }, null)
-                                compositor.closeAllOverlays()
-                            }
-                        }
-                        Text {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 12 * hostWin.s
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: compositor.activeFieldPlaceholder.length > 0
-                                  ? compositor.activeFieldPlaceholder
-                                  : "Wpisz tekst na stronę..."
-                            color: "#6f8ab0"
-                            font.pixelSize: 13 * hostWin.s
-                            elide: Text.ElideRight
-                            width: parent.width - 24 * hostWin.s
-                            visible: pageTextInput.text.length === 0
-                        }
-                    }
-
-                    // Insert text only (no Enter)
-                    Rectangle {
-                        width: 48 * hostWin.s
-                        height: parent.height
-                        radius: 12 * hostWin.s
-                        color: "#1b3357"
-                        Text {
-                            anchors.centerIn: parent
-                            text: "Wstaw"
-                            color: "#e6f1ff"
-                            font.pixelSize: 12 * hostWin.s
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: {
-                                if (pageTextInput.text.length > 0) {
-                                    var txt = pageTextInput.text
-                                    pageTextInput.text = ""
-                                    compositor.bridgeRequest("POST", "/text", { "text": txt, "enter": false }, null)
-                                }
-                            }
-                        }
-                    }
-
-                    // Insert + Enter
+                    // Submit / Enter
                     Rectangle {
                         width: 44 * hostWin.s
                         height: parent.height
-                        radius: 12 * hostWin.s
+                        radius: 10 * hostWin.s
                         color: "#00c8e8"
                         Text {
                             anchors.centerIn: parent
                             text: "↵"
                             color: "#06111f"
-                            font.pixelSize: 18 * hostWin.s
+                            font.pixelSize: 17 * hostWin.s
                             font.bold: true
                         }
                         MouseArea {
                             anchors.fill: parent
-                            onClicked: {
-                                var txt = pageTextInput.text
-                                pageTextInput.text = ""
-                                compositor.bridgeRequest("POST", "/text", { "text": txt, "enter": true }, null)
-                                compositor.closeAllOverlays()
-                            }
+                            onClicked: touchKeyboard.doSubmit()
                         }
                     }
                 }
@@ -917,8 +862,6 @@ WaylandCompositor {
                                 compositor.drawerOpen = false
                                 compositor.addressSheetOpen = false
                                 compositor.webInputOpen = true
-                                pageTextInput.text = ""
-                                pageTextInput.forceActiveFocus()
                             }
                         }
                     }
@@ -1006,8 +949,6 @@ WaylandCompositor {
                             anchors.fill: parent
                             onClicked: {
                                 compositor.webInputOpen = true
-                                pageTextInput.text = ""
-                                pageTextInput.forceActiveFocus()
                             }
                         }
                     }
@@ -1102,23 +1043,21 @@ WaylandCompositor {
                 property real previewX: 0
                 property real previewY: 0
 
-                function activeField() {
-                    return compositor.addressSheetOpen ? urlInput : pageTextInput
-                }
-
                 function typeChar(ch) {
-                    var f = activeField()
-                    if (!f) return
                     var out = shiftOn ? ch.toUpperCase() : ch
-                    f.text = f.text + out
                     if (shiftOn) shiftOn = false
+                    if (compositor.addressSheetOpen) {
+                        urlInput.text = urlInput.text + out
+                    } else if (compositor.webInputOpen) {
+                        compositor.bridgeRequest("POST", "/text", { "text": out, "enter": false }, null)
+                    }
                 }
 
                 function doBackspace() {
-                    var f = activeField()
-                    if (!f) return
-                    if (f.text.length > 0) {
-                        f.text = f.text.slice(0, f.text.length - 1)
+                    if (compositor.addressSheetOpen) {
+                        if (urlInput.text.length > 0) {
+                            urlInput.text = urlInput.text.slice(0, urlInput.text.length - 1)
+                        }
                     } else if (compositor.webInputOpen) {
                         compositor.bridgeRequest("POST", "/key", { "key": "Backspace" }, null)
                     }
@@ -1129,9 +1068,7 @@ WaylandCompositor {
                     if (compositor.addressSheetOpen) {
                         compositor.navigateTo(urlInput.text)
                     } else if (compositor.webInputOpen) {
-                        var txt = pageTextInput.text
-                        pageTextInput.text = ""
-                        compositor.bridgeRequest("POST", "/text", { "text": txt, "enter": true }, null)
+                        compositor.bridgeRequest("POST", "/key", { "key": "Enter" }, null)
                         compositor.closeAllOverlays()
                     }
                 }
@@ -1334,8 +1271,11 @@ WaylandCompositor {
                                 anchors.fill: parent
                                 onClicked: touchKeyboard.doBackspace()
                                 onPressAndHold: {
-                                    var f = touchKeyboard.activeField()
-                                    if (f) f.text = ""
+                                    if (compositor.addressSheetOpen) {
+                                        urlInput.text = ""
+                                    } else if (compositor.webInputOpen) {
+                                        compositor.bridgeRequest("POST", "/key", { "key": "Backspace" }, null)
+                                    }
                                 }
                             }
                         }
@@ -1412,15 +1352,15 @@ WaylandCompositor {
                             color: tldMa.pressed ? "#00c8e8" : "#1b2e4d"
                             Text {
                                 anchors.centerIn: parent
-                                text: compositor.addressSheetOpen ? ".pl" : "/"
+                                text: compositor.addressSheetOpen ? ".pl" : "@"
                                 color: "#00e5ff"
-                                font.pixelSize: 13 * hostWin.s
+                                font.pixelSize: 14 * hostWin.s
                                 font.bold: true
                             }
                             MouseArea {
                                 id: tldMa
                                 anchors.fill: parent
-                                onClicked: touchKeyboard.typeChar(compositor.addressSheetOpen ? ".pl" : "/")
+                                onClicked: touchKeyboard.typeChar(compositor.addressSheetOpen ? ".pl" : "@")
                             }
                         }
 

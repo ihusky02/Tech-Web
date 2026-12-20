@@ -83,7 +83,7 @@ async function executeCommand(cmd) {
         if (tab) {
           await chrome.tabs.sendMessage(tab.id, cmd).catch(() => {});
         }
-        break;
+        return;
     }
   } catch (e) {
     // Ignore command failures on restricted chrome:// tabs

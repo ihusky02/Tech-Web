@@ -69,14 +69,16 @@
 
   function insertTextInto(el, text) {
     if (!el) return;
-    el.focus();
+    try { el.focus(); } catch (e) {}
+    const isInput = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+    const before = isInput ? el.value : null;
     let inserted = false;
     try {
       inserted = document.execCommand("insertText", false, text);
     } catch (e) {
       inserted = false;
     }
-    if (!inserted && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
+    if (isInput && (!inserted || el.value === before)) {
       const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
       const end = typeof el.selectionEnd === "number" ? el.selectionEnd : el.value.length;
       const next = el.value.slice(0, start) + text + el.value.slice(end);
@@ -84,36 +86,52 @@
       try {
         el.setSelectionRange(start + text.length, start + text.length);
       } catch (e) {}
-      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      try {
+        el.dispatchEvent(new InputEvent("input", {
+          bubbles: true,
+          composed: true,
+          data: text,
+          inputType: "insertText"
+        }));
+      } catch (e) {
+        el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      }
       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
     }
   }
 
   function sendEnterTo(el) {
     if (!el) return;
+    try { el.focus(); } catch (e) {}
     const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
     el.dispatchEvent(new KeyboardEvent("keydown", opts));
     el.dispatchEvent(new KeyboardEvent("keypress", opts));
     el.dispatchEvent(new KeyboardEvent("keyup", opts));
     if (el.form && typeof el.form.requestSubmit === "function") {
-      try { el.form.requestSubmit(); } catch (e) {
-        try { el.form.submit(); } catch (e2) {}
-      }
-    } else if (el.form && typeof el.form.submit === "function") {
-      try { el.form.submit(); } catch (e) {}
+      try { el.form.requestSubmit(); return; } catch (e) {}
+    }
+    if (el.form && typeof el.form.submit === "function") {
+      try { el.form.submit(); return; } catch (e) {}
+    }
+    // Support Google Sign-In and SPA forms without native <form> submit
+    const nextBtn = document.querySelector("#identifierNext button, #passwordNext button, button[type='submit']");
+    if (nextBtn && typeof nextBtn.click === "function") {
+      try { nextBtn.click(); } catch (e) {}
     }
   }
 
   function sendBackspaceTo(el) {
     if (!el) return;
-    el.focus();
+    try { el.focus(); } catch (e) {}
+    const isInput = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+    const before = isInput ? el.value : null;
     let ok = false;
     try {
       ok = document.execCommand("delete", false, null);
     } catch (e) {
       ok = false;
     }
-    if (!ok && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
+    if (isInput && (!ok || el.value === before)) {
       const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
       const end = typeof el.selectionEnd === "number" ? el.selectionEnd : el.value.length;
       let next = el.value;
@@ -126,21 +144,45 @@
       }
       setNativeValue(el, next);
       try { el.setSelectionRange(pos, pos); } catch (e) {}
-      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      try {
+        el.dispatchEvent(new InputEvent("input", {
+          bubbles: true,
+          composed: true,
+          inputType: "deleteContentBackward"
+        }));
+      } catch (e) {
+        el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      }
+      el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    }
+  }
+
+  function focusNextField(el) {
+    const all = Array.prototype.slice.call(document.querySelectorAll("input, textarea, [contenteditable='true']"))
+      .filter((x) => isEditable(x) && x.offsetParent !== null);
+    if (!all.length) return;
+    const idx = all.indexOf(el);
+    const next = all[(idx + 1) % all.length];
+    if (next) {
+      next.focus();
+      setTimeout(reportFocus, 20);
     }
   }
 
   chrome.runtime.onMessage.addListener((cmd) => {
     if (!cmd || !cmd.action) return;
-    const el = isEditable(deepActiveElement()) ? deepActiveElement() : (isEditable(lastFocusedEl) ? lastFocusedEl : null);
+    const active = deepActiveElement();
+    const el = isEditable(active) ? active : (lastFocusedEl && lastFocusedEl.isConnected && isEditable(lastFocusedEl) ? lastFocusedEl : null);
+    if (!el) return;
     if (cmd.action === "text") {
       if (cmd.text) insertTextInto(el, cmd.text);
       if (cmd.enter) sendEnterTo(el);
     } else if (cmd.action === "key") {
       if (cmd.key === "Backspace") sendBackspaceTo(el);
       else if (cmd.key === "Enter") sendEnterTo(el);
+      else if (cmd.key === "Tab") focusNextField(el);
     } else if (cmd.action === "blur") {
-      if (el && typeof el.blur === "function") el.blur();
+      if (typeof el.blur === "function") el.blur();
       lastFocusedEl = null;
       lastStateKey = "0||0";
     }
