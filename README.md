@@ -10,7 +10,9 @@
 </p>
 
 <p align="center">
-  <img src="screenshots/tech-web-sailfish.png" alt="Tech-Web running on Sailfish OS" width="320" />
+  <img src="screenshots/tech-web-sailfish.png" alt="Tech-Web browsing YouTube on Sailfish OS" width="280" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="screenshots/tech-web-keyboard.png" alt="Tech-Web bottom address dock and built-in touch keyboard" width="280" />
 </p>
 
 ---
