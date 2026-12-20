@@ -13,7 +13,7 @@
 
 ## Overview
 
-**Tech-Web** (`harbour-tech-web`) is a Sailfish OS-native Silica browser shell and shared **Chromium rendering engine** designed to bring modern web standards and full web apps (such as **YouTube Music**, YouTube, GitHub, and banking portals) to Sailfish OS without requiring Android/Waydroid or Flatpak.
+Built exclusively for Sailfish OS, **Tech-Web** (`harbour-tech-web`) is a modern web browser powered by an adaptive Chromium engine designed to handle today's demanding web standards without compromise. Beyond everyday browsing, it serves as a shared rendering engine for isolated Progressive Web Apps such as YouTube Music, letting them launch directly from the Sailfish app grid with their own icons and sessions. At startup, Tech-Web automatically inspects the device's screen geometry, available memory, and GPU driver capabilities, stepping smoothly between hardware-accelerated rendering, safe GLES, and software fallback to stay responsive across different hardware. Security and privacy sit at the core of the experience, combining process isolation with an end-to-end encrypted local password vault and bookmark store. With a lightweight Chrome companion extension, users can seamlessly keep their bookmarks and passwords synchronized across devices through their own encrypted Google Drive app folder. Finally, built-in GitHub Releases integration ensures Tech-Web stays up to date automatically whenever a new version tag is published.
 
 ### Key Features
 - **Modern Chromium Ozone-Wayland engine on Sailfish OS:** Runs an up-to-date Chromium (`aarch64`) inside a lightweight unprivileged user-namespace runtime (`unshare -U -r -m`) stored under `~/.local/share/harbour-tech-web/engine/`, bridging cleanly to Sailfish OS Wayland (`opt-qt5-qtwayland` XdgShell compositor) and PulseAudio.
@@ -31,9 +31,9 @@ chmod +x install.sh
 ./install.sh root@192.168.100.121
 ```
 
-For full Wayland `xdg-shell` embedding on Sailfish OS Lipstick, install `opt-qt5-qtwayland` from Sailfish OS Chum:
+For full Wayland `xdg-shell` embedding on Sailfish OS Lipstick, install `opt-qt5-qtwayland` and `opt-qt5-qtdeclarative-tools` from Sailfish OS Chum:
 ```bash
-zypper install opt-qt5-qtwayland
+zypper install opt-qt5-qtwayland opt-qt5-qtdeclarative-tools
 ```
 Then open **Tech-Web** on your phone and tap **Install Chromium engine**.
 

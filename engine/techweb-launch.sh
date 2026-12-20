@@ -1,10 +1,20 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # techweb-launch.sh - Adaptive Chromium Ozone-Wayland launcher for Sailfish OS (Browser & WebApp/PWA modes)
 #
 # Usage:
 #   techweb-launch.sh --url "https://example.com" [--profile default] [--webapp-id ytmusic] [--title "YouTube Music"] [--gpu auto|accelerated|safe_gles|software] [--scale 2.5] [--ua mobile|desktop]
 set -euo pipefail
+
+PATH="/usr/sbin:/sbin:${PATH}"
+export PATH
+
+UNSHARE_RUN_ARGS="-U -r -m"
+if unshare -U -c --keep-caps -m true >/dev/null 2>&1; then
+    UNSHARE_RUN_ARGS="-U -c --keep-caps -m"
+elif unshare -U -r --map-auto -m true >/dev/null 2>&1; then
+    UNSHARE_RUN_ARGS="-U -r --map-auto -m"
+fi
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 DATA_DIR="${HOME}/.local/share/harbour-tech-web"
@@ -81,15 +91,20 @@ PY
 )"
 
 # Sync Sailfish OS DNS into rootfs before launch
+rm -f "${ROOTFS}/etc/resolv.conf" 2>/dev/null || true
 cp -L /etc/resolv.conf "${ROOTFS}/etc/resolv.conf" 2>/dev/null || true
 
 # Start nested Qt 5.15 Wayland XdgShell compositor if opt-qt5 is installed on Sailfish OS
 SOCK_NAME="wayland-techweb"
 HOST_XDG_RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 COMPOSITOR_PID=""
+CHROME_PID=""
 rm -f "${HOST_XDG_RT}/${SOCK_NAME}" "${HOST_XDG_RT}/${SOCK_NAME}.lock" 2>/dev/null || true
 
 cleanup() {
+    if [ -n "$CHROME_PID" ]; then
+        kill "$CHROME_PID" 2>/dev/null || true
+    fi
     if [ -n "$COMPOSITOR_PID" ]; then
         kill "$COMPOSITOR_PID" 2>/dev/null || true
     fi
@@ -98,15 +113,18 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ -x /opt/qt5/bin/qmlscene ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]; then
-    LD_LIBRARY_PATH="/opt/qt5/lib64:/opt/qt5/lib:${LD_LIBRARY_PATH:-}" \
-    QML2_IMPORT_PATH="/opt/qt5/qml" \
-    QT_PLUGIN_PATH="/opt/qt5/plugins" \
-    QT_QPA_PLATFORM="wayland" \
-    WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-../../display/wayland-0}" \
-    /opt/qt5/bin/qmlscene \
-        -I /opt/qt5/qml \
-        "${SCRIPT_DIR}/techweb-compositor.qml" \
-        >>"$LOG_FILE" 2>&1 &
+    env -u QMLSCENE_DEVICE -u QT_QUICK_BACKEND -u QT_IM_MODULE \
+        LD_LIBRARY_PATH="/opt/qt5/lib64:/opt/qt5/lib:${LD_LIBRARY_PATH:-}" \
+        QML2_IMPORT_PATH="/opt/qt5/lib64/qt5/qml:/opt/qt5/qml" \
+        QT_PLUGIN_PATH="/opt/qt5/lib64/qt5/plugins:/opt/qt5/plugins" \
+        QT_QPA_PLATFORM="wayland" \
+        QT_WAYLAND_SHELL_INTEGRATION="wl-shell" \
+        QT_WAYLAND_DISABLE_WINDOWDECORATION="1" \
+        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-../../display/wayland-0}" \
+        /opt/qt5/bin/qmlscene \
+            -I /opt/qt5/lib64/qt5/qml \
+            "${SCRIPT_DIR}/techweb-compositor.qml" \
+            >>"$LOG_FILE" 2>&1 &
     COMPOSITOR_PID=$!
     # Wait up to 4s for compositor socket
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
@@ -115,11 +133,34 @@ if [ -x /opt/qt5/bin/qmlscene ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]
     done
 fi
 
-build_gpu_flags() {
-    local mode="$1"
+run_chromium_once() {
+    mode="$1"
+    if [ "$UA_MODE" = "mobile" ]; then
+        ua_str="Mozilla/5.0 (Linux; Android 14; SailfishOS; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 TechWeb/0.1"
+    else
+        ua_str="Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 TechWeb/0.1"
+    fi
+
+    set -- \
+        "--no-sandbox" \
+        "--ozone-platform=wayland" \
+        "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService" \
+        "--touch-events=enabled" \
+        "--force-device-scale-factor=${RESOLVED_SCALE}" \
+        "--window-size=${RESOLVED_W},${RESOLVED_H}" \
+        "--user-data-dir=/techweb-profile" \
+        "--no-first-run" \
+        "--no-default-browser-check" \
+        "--disable-background-media-suspend" \
+        "--autoplay-policy=no-user-gesture-required" \
+        "--renderer-process-limit=${RENDERER_LIMIT}" \
+        "--js-flags=--max-old-space-size=${JS_HEAP_MB}" \
+        "--user-agent=${ua_str}" \
+        "--class=harbour-tech-web"
+
     case "$mode" in
         accelerated)
-            printf "%s\n" \
+            set -- "$@" \
                 "--use-gl=egl" \
                 "--enable-gpu-rasterization" \
                 "--enable-zero-copy" \
@@ -127,68 +168,36 @@ build_gpu_flags() {
                 "--enable-accelerated-video-decode"
             ;;
         safe_gles)
-            printf "%s\n" \
+            set -- "$@" \
                 "--use-gl=angle" \
                 "--use-angle=gles-egl" \
                 "--disable-gpu-vsync" \
                 "--disable-zero-copy"
             ;;
         software|*)
-            printf "%s\n" \
+            set -- "$@" \
                 "--disable-gpu" \
                 "--disable-gpu-compositing" \
                 "--use-gl=swiftshader" \
                 "--enable-unsafe-swiftshader"
             ;;
     esac
-}
-
-run_chromium_once() {
-    local mode="$1"
-    local ua_str=""
-    if [ "$UA_MODE" = "mobile" ]; then
-        ua_str="Mozilla/5.0 (Linux; Android 14; SailfishOS; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 TechWeb/0.1"
-    else
-        ua_str="Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 TechWeb/0.1"
-    fi
-
-    local flags=(
-        "--no-sandbox"
-        "--ozone-platform=wayland"
-        "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService"
-        "--touch-events=enabled"
-        "--force-device-scale-factor=${RESOLVED_SCALE}"
-        "--window-size=${RESOLVED_W},${RESOLVED_H}"
-        "--user-data-dir=/techweb-profile"
-        "--no-first-run"
-        "--no-default-browser-check"
-        "--disable-background-media-suspend"
-        "--autoplay-policy=no-user-gesture-required"
-        "--renderer-process-limit=${RENDERER_LIMIT}"
-        "--js-flags=--max-old-space-size=${JS_HEAP_MB}"
-        "--user-agent=${ua_str}"
-        "--class=harbour-tech-web"
-    )
-
-    while IFS= read -r gf; do
-        [ -n "$gf" ] && flags+=("$gf")
-    done < <(build_gpu_flags "$mode")
 
     if [ -n "$WEBAPP_ID" ]; then
-        flags+=("--app=${URL}")
+        set -- "$@" "--app=${URL}"
     else
-        flags+=("${URL}")
+        set -- "$@" "${URL}"
     fi
 
-    local target_sock="${SOCK_NAME}"
-    local target_rt="/run/techweb-rt"
+    target_sock="${SOCK_NAME}"
     if [ ! -S "${HOST_XDG_RT}/${SOCK_NAME}" ]; then
         # Direct host socket fallback
         target_sock="wayland-0"
     fi
 
-    unshare -U -r -m /bin/sh -c '
+    unshare ${UNSHARE_RUN_ARGS} /bin/sh -c '
         set -e
+        PATH=/usr/sbin:/sbin:/usr/bin:/bin
         ROOTFS="$1"; HOST_RT="$2"; PROF="$3"; SOCK="$4"; shift 4
         mkdir -p "$ROOTFS/techweb-profile" "$ROOTFS/run/techweb-rt" "$ROOTFS/run/pulse"
         mount --rbind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" || true
@@ -200,15 +209,25 @@ run_chromium_once() {
             mkdir -p "$ROOTFS/run/display"
             mount --bind /run/display "$ROOTFS/run/display" 2>/dev/null || true
         fi
+        if [ -d /run/dbus ]; then
+            mkdir -p "$ROOTFS/run/dbus"
+            mount --bind /run/dbus "$ROOTFS/run/dbus" 2>/dev/null || true
+        fi
         exec chroot "$ROOTFS" /usr/bin/env -i \
             HOME=/techweb-profile \
             PATH=/usr/local/bin:/usr/bin:/bin \
             XDG_RUNTIME_DIR=/run/techweb-rt \
             WAYLAND_DISPLAY="$SOCK" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/techweb-rt/dbus/user_bus_socket" \
             PULSE_SERVER="unix:/run/techweb-rt/pulse/native" \
             LANG=C.UTF-8 \
             /usr/bin/chromium "$@"
-    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "${flags[@]}" >>"$LOG_FILE" 2>&1
+    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$@" >>"$LOG_FILE" 2>&1 &
+    CHROME_PID=$!
+    wait "$CHROME_PID"
+    local_rc=$?
+    CHROME_PID=""
+    return "$local_rc"
 }
 
 START_TS="$(date +%s)"

@@ -625,7 +625,7 @@ def install_engine(force: bool = False) -> Dict[str, Any]:
     def _worker() -> None:
         global _ENGINE_INSTALLING
         try:
-            cmd = ["bash", str(script)]
+            cmd = ["sh", str(script)]
             if force:
                 cmd.append("--force")
             proc = subprocess.Popen(
@@ -736,7 +736,7 @@ def launch_url(
     effective_ua = ua_mode if ua_mode in ("mobile", "desktop") else str(settings.get("defaultUa") or "mobile")
 
     cmd = [
-        "bash",
+        "sh",
         str(launcher),
         "--url", target,
         "--title", title or "Tech-Web",

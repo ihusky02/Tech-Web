@@ -1,8 +1,16 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # techweb-engine-bootstrap.sh - Install minimal isolated Debian ARM64 Chromium Ozone-Wayland runtime
 # into ~/.local/share/harbour-tech-web/engine/rootfs without requiring Flatpak or Android VM.
 set -euo pipefail
+
+PATH="/usr/sbin:/sbin:${PATH}"
+export PATH
+
+UNSHARE_EXTRA=""
+if unshare -U -r --map-auto true >/dev/null 2>&1; then
+    UNSHARE_EXTRA="--map-auto"
+fi
 
 DATA_DIR="${HOME}/.local/share/harbour-tech-web"
 ENGINE_DIR="${DATA_DIR}/engine"
@@ -20,12 +28,9 @@ case "$ARCH" in
         ;;
 esac
 
-# Official Debian cloud/container rootfs tarball mirror (bookworm minimal base, ~28 MB)
+# Official LinuxContainers minimal Debian bookworm rootfs image (~28 MB)
 DEBIAN_SUITE="bookworm"
-ROOTFS_URLS=(
-    "https://github.com/debuerreotype/docker-debian-artifacts/raw/dist-${DEB_ARCH}/${DEBIAN_SUITE}/slim/oci/blobs/rootfs.tar.gz"
-    "https://deb.debian.org/debian/pool/main/d/debootstrap/"
-)
+IMG_BASE="https://images.linuxcontainers.org/images/debian/${DEBIAN_SUITE}/${DEB_ARCH}/default"
 
 stage() {
     echo "STAGE:$1:$2"
@@ -37,43 +42,41 @@ if [ -x "${ROOTFS}/usr/bin/chromium" ] && [ "${1:-}" != "--force" ]; then
 fi
 
 mkdir -p "$ENGINE_DIR" "$TMP_DIR"
-rm -rf "${ROOTFS}.new"
+unshare -U -r ${UNSHARE_EXTRA} rm -rf "${ROOTFS}.new" 2>/dev/null || rm -rf "${ROOTFS}.new"
 mkdir -p "${ROOTFS}.new"
 
 stage "downloading" "Downloading minimal Debian ${DEBIAN_SUITE} (${DEB_ARCH}) runtime..."
 
-TARBALL="${TMP_DIR}/debian-slim-${DEB_ARCH}.tar.gz"
-if ! curl -fsSL --retry 3 --connect-timeout 20 -o "$TARBALL" "${ROOTFS_URLS[0]}"; then
-    # Fallback: resolve latest rootfs tarball from Linux Containers image server (images.linuxcontainers.org)
-    stage "downloading" "Trying LinuxContainers Debian ${DEBIAN_SUITE} (${DEB_ARCH}) mirror..."
-    IMG_BASE="https://images.linuxcontainers.org/images/debian/${DEBIAN_SUITE}/${DEB_ARCH}/default"
-    LATEST_DIR="$(curl -fsSL --connect-timeout 15 "${IMG_BASE}/" | grep -oE '[0-9]{8}_[0-9]{2}:[0-9]{2}/' | sort | tail -n 1 || true)"
-    if [ -z "$LATEST_DIR" ]; then
-        echo "ERROR: Could not locate Debian ${DEBIAN_SUITE} ${DEB_ARCH} base image." >&2
-        exit 1
-    fi
-    TARBALL="${TMP_DIR}/debian-rootfs.tar.xz"
-    curl -fsSL --retry 3 --connect-timeout 20 -o "$TARBALL" "${IMG_BASE}/${LATEST_DIR}rootfs.tar.xz"
+LATEST_DIR="$(curl -fsSL --retry 3 --connect-timeout 20 "${IMG_BASE}/" | grep -oE '[0-9]{8}_[0-9]{2}:[0-9]{2}/' | sort | tail -n 1 || true)"
+if [ -z "$LATEST_DIR" ]; then
+    echo "ERROR: Could not locate Debian ${DEBIAN_SUITE} ${DEB_ARCH} base image." >&2
+    exit 1
 fi
+TARBALL="${TMP_DIR}/debian-rootfs.tar.xz"
+curl -fsSL --retry 3 --connect-timeout 20 -o "$TARBALL" "${IMG_BASE}/${LATEST_DIR}rootfs.tar.xz"
 
 stage "extracting" "Extracting base runtime into user storage..."
-unshare -U -r tar -xf "$TARBALL" -C "${ROOTFS}.new" --exclude='dev/*'
+unshare -U -r ${UNSHARE_EXTRA} tar -xf "$TARBALL" -C "${ROOTFS}.new" --exclude='dev/*'
 
-# Copy DNS resolver & basic /etc files from host Sailfish OS
+# Copy DNS resolver & basic /etc files from host Sailfish OS (remove broken systemd symlink first)
 mkdir -p "${ROOTFS}.new/etc" "${ROOTFS}.new/dev" "${ROOTFS}.new/proc" "${ROOTFS}.new/sys" "${ROOTFS}.new/tmp" "${ROOTFS}.new/run"
+chmod 1777 "${ROOTFS}.new/tmp" 2>/dev/null || true
+rm -f "${ROOTFS}.new/etc/resolv.conf"
 cp -L /etc/resolv.conf "${ROOTFS}.new/etc/resolv.conf" 2>/dev/null || printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "${ROOTFS}.new/etc/resolv.conf"
 
-# Configure apt to keep disk footprint minimal
+# Configure apt to keep disk footprint minimal and work cleanly inside unprivileged userns
 cat > "${ROOTFS}.new/etc/apt/apt.conf.d/99techweb-minimal" << 'EOF'
 APT::Install-Recommends "0";
 APT::Install-Suggests "0";
+APT::Sandbox::User "root";
 Acquire::Languages "none";
 EOF
 
 stage "installing_chromium" "Installing Chromium Ozone-Wayland, Mesa GLES/EGL, audio & fonts..."
 
-unshare -U -r -m /bin/sh -c "
+unshare -U -r ${UNSHARE_EXTRA} -m /bin/sh -c "
 set -e
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
 mount --rbind /proc '${ROOTFS}.new/proc' 2>/dev/null || mount -t proc proc '${ROOTFS}.new/proc' || true
 mount --rbind /sys '${ROOTFS}.new/sys' 2>/dev/null || true
 mount --rbind /dev '${ROOTFS}.new/dev' 2>/dev/null || true
@@ -85,6 +88,7 @@ chroot '${ROOTFS}.new' /usr/bin/env -i \
         apt-get update && \
         apt-get install -y --no-install-recommends \
             chromium \
+            libegl1 \
             libegl-mesa0 \
             libgl1-mesa-dri \
             libgles2 \
@@ -107,14 +111,14 @@ if [ ! -x "${ROOTFS}.new/usr/bin/chromium" ]; then
 fi
 
 stage "verifying" "Verifying Chromium engine version..."
-CHROMIUM_VER="$(unshare -U -r chroot "${ROOTFS}.new" /usr/bin/chromium --version 2>/dev/null || echo 'Chromium')"
+CHROMIUM_VER="$(unshare -U -r ${UNSHARE_EXTRA} chroot "${ROOTFS}.new" /usr/bin/chromium --version 2>/dev/null || echo 'Chromium')"
 
-rm -rf "${ROOTFS}.old"
+unshare -U -r ${UNSHARE_EXTRA} rm -rf "${ROOTFS}.old" 2>/dev/null || rm -rf "${ROOTFS}.old"
 if [ -d "$ROOTFS" ]; then
     mv "$ROOTFS" "${ROOTFS}.old"
 fi
 mv "${ROOTFS}.new" "$ROOTFS"
-rm -rf "${ROOTFS}.old" "$TMP_DIR"
+unshare -U -r ${UNSHARE_EXTRA} rm -rf "${ROOTFS}.old" "$TMP_DIR" 2>/dev/null || rm -rf "${ROOTFS}.old" "$TMP_DIR"
 
 echo "${CHROMIUM_VER}" > "${ENGINE_DIR}/ENGINE_VERSION"
 stage "ready" "Installed ${CHROMIUM_VER}"

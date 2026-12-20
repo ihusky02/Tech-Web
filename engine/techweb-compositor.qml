@@ -16,8 +16,8 @@ WaylandCompositor {
 
         window: Window {
             id: hostWin
-            width: 1080
-            height: 2340
+            width: Screen.width > 0 ? Screen.width : 1080
+            height: Screen.height > 0 ? Screen.height : 2340
             visible: true
             color: "#0b1220"
             title: "Tech-Web"

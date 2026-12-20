@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # install.sh - Install Tech-Web (harbour-tech-web) on Sailfish OS
 #
