@@ -76,15 +76,22 @@ if os.path.isfile(pfile):
         cfg = {}
 gpu = gpu_arg if gpu_arg and gpu_arg != "auto" else cfg.get("effectiveMode", "safe_gles")
 scale = scale_arg if scale_arg else str(cfg.get("scaleFactor", "2.5"))
-w = str(cfg.get("screenWidth", w_arg))
-h = str(cfg.get("screenHeight", h_arg))
+w = int(cfg.get("screenWidth", w_arg) or w_arg)
+h = int(cfg.get("screenHeight", h_arg) or h_arg)
+ui_scale = max(1, min(4, int(round(float(scale)))))
+# Render Chromium at 2x Retina on 3x+ HiDPI screens (2.25x faster software raster + hardware Adreno upscale)
+render_scale = 2 if ui_scale >= 2 else 1
+dip_w = max(320, int(round(w / ui_scale)))
+dip_h = max(480, int(round(h / ui_scale)))
 ram_mb = int(cfg.get("ramTotalMb", 4096))
 renderer_limit = 2 if ram_mb < 3500 else (3 if ram_mb < 6000 else 5)
 js_heap = 256 if ram_mb < 3500 else (384 if ram_mb < 6000 else 512)
 print(f"RESOLVED_GPU={shlex.quote(gpu)}")
 print(f"RESOLVED_SCALE={shlex.quote(scale)}")
-print(f"RESOLVED_W={shlex.quote(w)}")
-print(f"RESOLVED_H={shlex.quote(h)}")
+print(f"RESOLVED_UI_SCALE={ui_scale}")
+print(f"RESOLVED_RENDER_SCALE={render_scale}")
+print(f"RESOLVED_W={dip_w}")
+print(f"RESOLVED_H={dip_h}")
 print(f"RENDERER_LIMIT={renderer_limit}")
 print(f"JS_HEAP_MB={js_heap}")
 PY
@@ -94,38 +101,105 @@ PY
 rm -f "${ROOTFS}/etc/resolv.conf" 2>/dev/null || true
 cp -L /etc/resolv.conf "${ROOTFS}/etc/resolv.conf" 2>/dev/null || true
 
-# Start nested Qt 5.15 Wayland XdgShell compositor if opt-qt5 is installed on Sailfish OS
-SOCK_NAME="wayland-techweb"
+# Per-profile isolated Wayland socket & lifecycle management so WebApps (e.g. YouTube Music)
+# can run in parallel with Browser, while re-launching the SAME profile cleanly foregrounds it.
+SAFE_PROF="$(printf "%s" "$PROFILE_NAME" | tr -cd 'a-zA-Z0-9_-')"
+[ -n "$SAFE_PROF" ] || SAFE_PROF="default"
+SOCK_NAME="wayland-techweb-${SAFE_PROF}"
 HOST_XDG_RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+PID_FILE="${DATA_DIR}/run-${SAFE_PROF}.pids"
+COMP_QML="${DATA_DIR}/comp-${SAFE_PROF}.qml"
 COMPOSITOR_PID=""
+BRIDGE_PID=""
 CHROME_PID=""
+
+# Compute deterministic loopback CDP & HTTP bridge ports per profile
+eval "$(python3 - "$SAFE_PROF" << 'PY'
+import hashlib, sys
+h = int(hashlib.md5(sys.argv[1].encode("utf-8")).hexdigest()[:4], 16)
+base = 19200 + (h % 350) * 2
+print(f"CDP_PORT={base}")
+print(f"BRIDGE_PORT={base + 1}")
+PY
+)"
+
+IS_WEBAPP_BOOL="false"
+if [ -n "$WEBAPP_ID" ]; then
+    IS_WEBAPP_BOOL="true"
+fi
+
+# Terminate any previous instance of THIS same profile cleanly so SingletonLock never blocks launch
+if [ -f "$PID_FILE" ]; then
+    while IFS= read -r old_pid; do
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            kill "$old_pid" 2>/dev/null || true
+        fi
+    done < "$PID_FILE"
+    sleep 0.5
+    while IFS= read -r old_pid; do
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            kill -9 "$old_pid" 2>/dev/null || true
+        fi
+    done < "$PID_FILE"
+    rm -f "$PID_FILE"
+fi
+rm -f "${USER_DATA_HOST}/SingletonLock" "${USER_DATA_HOST}/SingletonCookie" "${USER_DATA_HOST}/SingletonSocket" 2>/dev/null || true
 rm -f "${HOST_XDG_RT}/${SOCK_NAME}" "${HOST_XDG_RT}/${SOCK_NAME}.lock" 2>/dev/null || true
 
 cleanup() {
     if [ -n "$CHROME_PID" ]; then
         kill "$CHROME_PID" 2>/dev/null || true
     fi
+    if [ -n "$BRIDGE_PID" ]; then
+        kill "$BRIDGE_PID" 2>/dev/null || true
+    fi
     if [ -n "$COMPOSITOR_PID" ]; then
         kill "$COMPOSITOR_PID" 2>/dev/null || true
     fi
-    rm -f "${HOST_XDG_RT}/${SOCK_NAME}" "${HOST_XDG_RT}/${SOCK_NAME}.lock" 2>/dev/null || true
+    if [ -f "$PID_FILE" ] && grep -qx "$$" "$PID_FILE" 2>/dev/null; then
+        rm -f "$PID_FILE" "${HOST_XDG_RT}/${SOCK_NAME}" "${HOST_XDG_RT}/${SOCK_NAME}.lock" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT INT TERM
 
+# Start local loopback HTTP->CDP bridge for touch bottom bar navigation, tabs & keyboard input
+if [ -f "${SCRIPT_DIR}/techweb-cdp-bridge.py" ]; then
+    python3 "${SCRIPT_DIR}/techweb-cdp-bridge.py" "$BRIDGE_PORT" "$CDP_PORT" >>"$LOG_FILE" 2>&1 &
+    BRIDGE_PID=$!
+fi
+
 if [ -x /opt/qt5/bin/qmlscene ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]; then
+    python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "$IS_WEBAPP_BOOL" "$TITLE" "$URL" << 'PY'
+import json, sys
+src, dst, sock, scale, rscale, bport, is_wa, title, url = sys.argv[1:10]
+txt = open(src, "r", encoding="utf-8").read()
+txt = txt.replace('socketName: "wayland-techweb"', f'socketName: {json.dumps(sock)}')
+txt = txt.replace('property int uiScale: 3', f'property int uiScale: {int(scale)}')
+txt = txt.replace('property int renderScale: 2', f'property int renderScale: {int(rscale)}')
+txt = txt.replace('property int bridgePort: 19222', f'property int bridgePort: {int(bport)}')
+txt = txt.replace('property bool isWebApp: false', f'property bool isWebApp: {is_wa}')
+txt = txt.replace('property string initialTitle: "Tech-Web"', f'property string initialTitle: {json.dumps(title or "Tech-Web")}')
+txt = txt.replace('property string initialUrl: "https://duckduckgo.com"', f'property string initialUrl: {json.dumps(url)}')
+with open(dst, "w", encoding="utf-8") as f:
+    f.write(txt)
+PY
+
     env -u QMLSCENE_DEVICE -u QT_QUICK_BACKEND -u QT_IM_MODULE \
+        -u QT_WAYLAND_RESIZE_AFTER_SWAP -u QT_WAYLAND_COMPOSITOR_NO_THROTTLE \
         LD_LIBRARY_PATH="/opt/qt5/lib64:/opt/qt5/lib:${LD_LIBRARY_PATH:-}" \
         QML2_IMPORT_PATH="/opt/qt5/lib64/qt5/qml:/opt/qt5/qml" \
         QT_PLUGIN_PATH="/opt/qt5/lib64/qt5/plugins:/opt/qt5/plugins" \
+        QSG_RENDER_LOOP="basic" \
         QT_QPA_PLATFORM="wayland" \
         QT_WAYLAND_SHELL_INTEGRATION="wl-shell" \
         QT_WAYLAND_DISABLE_WINDOWDECORATION="1" \
         WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-../../display/wayland-0}" \
         /opt/qt5/bin/qmlscene \
             -I /opt/qt5/lib64/qt5/qml \
-            "${SCRIPT_DIR}/techweb-compositor.qml" \
+            "$COMP_QML" \
             >>"$LOG_FILE" 2>&1 &
     COMPOSITOR_PID=$!
+    printf "%s\n%s\n%s\n" "$$" "$COMPOSITOR_PID" "$BRIDGE_PID" > "$PID_FILE"
     # Wait up to 4s for compositor socket
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
         [ -S "${HOST_XDG_RT}/${SOCK_NAME}" ] && break
@@ -143,16 +217,25 @@ run_chromium_once() {
 
     set -- \
         "--no-sandbox" \
+        "--test-type" \
+        "--disable-dev-shm-usage" \
         "--ozone-platform=wayland" \
         "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService" \
+        "--enable-viewport" \
+        "--enable-smooth-scrolling" \
+        "--num-raster-threads=4" \
         "--touch-events=enabled" \
-        "--force-device-scale-factor=${RESOLVED_SCALE}" \
         "--window-size=${RESOLVED_W},${RESOLVED_H}" \
         "--user-data-dir=/techweb-profile" \
         "--no-first-run" \
         "--no-default-browser-check" \
+        "--disable-session-crashed-bubble" \
+        "--hide-crash-restore-bubble" \
+        "--disable-notifications" \
         "--disable-background-media-suspend" \
         "--autoplay-policy=no-user-gesture-required" \
+        "--remote-debugging-port=${CDP_PORT}" \
+        "--remote-debugging-address=127.0.0.1" \
         "--renderer-process-limit=${RENDERER_LIMIT}" \
         "--js-flags=--max-old-space-size=${JS_HEAP_MB}" \
         "--user-agent=${ua_str}" \
@@ -177,17 +260,13 @@ run_chromium_once() {
         software|*)
             set -- "$@" \
                 "--disable-gpu" \
-                "--disable-gpu-compositing" \
-                "--use-gl=swiftshader" \
-                "--enable-unsafe-swiftshader"
+                "--disable-gpu-compositing"
             ;;
     esac
 
-    if [ -n "$WEBAPP_ID" ]; then
-        set -- "$@" "--app=${URL}"
-    else
-        set -- "$@" "${URL}"
-    fi
+    # Always run Chromium in frameless --app= viewport mode so Tech-Web's native touch bottom bar
+    # replaces desktop Chromium chrome (no desktop tabs, no window buttons, full mobile screen)
+    set -- "$@" "--app=${URL}"
 
     target_sock="${SOCK_NAME}"
     if [ ! -S "${HOST_XDG_RT}/${SOCK_NAME}" ]; then
@@ -213,6 +292,8 @@ run_chromium_once() {
             mkdir -p "$ROOTFS/run/dbus"
             mount --bind /run/dbus "$ROOTFS/run/dbus" 2>/dev/null || true
         fi
+        CHROMIUM_BIN="/usr/lib/chromium/chromium"
+        [ -x "$ROOTFS$CHROMIUM_BIN" ] || CHROMIUM_BIN="/usr/bin/chromium"
         exec chroot "$ROOTFS" /usr/bin/env -i \
             HOME=/techweb-profile \
             PATH=/usr/local/bin:/usr/bin:/bin \
@@ -221,9 +302,10 @@ run_chromium_once() {
             DBUS_SESSION_BUS_ADDRESS="unix:path=/run/techweb-rt/dbus/user_bus_socket" \
             PULSE_SERVER="unix:/run/techweb-rt/pulse/native" \
             LANG=C.UTF-8 \
-            /usr/bin/chromium "$@"
+            "$CHROMIUM_BIN" "$@"
     ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$@" >>"$LOG_FILE" 2>&1 &
     CHROME_PID=$!
+    printf "%s\n" "$CHROME_PID" >> "$PID_FILE"
     wait "$CHROME_PID"
     local_rc=$?
     CHROME_PID=""

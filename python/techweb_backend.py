@@ -504,10 +504,12 @@ def probe_hardware_profile(screen_w: int = 1080, screen_h: int = 2340, pixel_rat
     except Exception:
         crash_count = 0
 
-    # Recommended rendering mode based on GPU driver stability & crash telemetry
-    if gpu_info["hasDriRender"] and total_mb >= 3500 and crash_count == 0:
-        recommended = "safe_gles"
-    elif gpu_info["hasKgsl"] and crash_count == 0:
+    # Recommended rendering mode based on GPU driver compatibility & crash telemetry:
+    # On Sailfish OS libhybris (Qualcomm KGSL / msm_drm), Debian Mesa lacks a native
+    # msm_drm_dri.so driver so Chromium's GPU rasterizer fails StagingBuffer allocation;
+    # Qt 5.15 compositor still uses Adreno hardware OpenGL ES 3.2 while Chromium's
+    # multi-threaded software Skia rasterizer gives smooth, glitch-free scrolling.
+    if gpu_info["hasDriRender"] and not gpu_info["hasKgsl"] and total_mb >= 3500 and crash_count == 0:
         recommended = "safe_gles"
     else:
         recommended = "software"
@@ -520,11 +522,14 @@ def probe_hardware_profile(screen_w: int = 1080, screen_h: int = 2340, pixel_rat
     else:
         effective = pref_mode
 
-    # Compute responsive scale factor suited to screen width & Sailfish pixelRatio
+    # Compute responsive mobile scale factor from physical screen width (~408 CSS px on phones)
     sw = max(360, int(screen_w or 1080))
     sh = max(640, int(screen_h or 2340))
     pr = float(pixel_ratio or 2.5)
-    auto_scale = round(max(1.25, min(3.0, pr if pr >= 1.25 else (sw / 412.0))), 2)
+    if sw < 1600:
+        auto_scale = round(max(1.5, min(3.5, sw / 408.0)), 2)
+    else:
+        auto_scale = round(max(1.25, min(3.0, pr)), 2)
     scale_override = settings.get("scaleOverride")
     scale_factor = float(scale_override) if scale_override else auto_scale
 
@@ -599,8 +604,15 @@ def get_engine_status() -> Dict[str, Any]:
     size_mb = 0
     if installed:
         try:
-            st = subprocess.check_output(["du", "-sm", str(ROOTFS_DIR)], text=True, timeout=5)
-            size_mb = int(st.split()[0])
+            proc = subprocess.run(
+                ["du", "-sm", str(ROOTFS_DIR)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            )
+            if proc.stdout.strip():
+                size_mb = int(proc.stdout.split()[0])
         except Exception:
             size_mb = 0
     return {

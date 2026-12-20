@@ -31,7 +31,7 @@ chmod +x install.sh
 ./install.sh root@192.168.100.121
 ```
 
-For full Wayland `xdg-shell` embedding on Sailfish OS Lipstick, install `opt-qt5-qtwayland` and `opt-qt5-qtdeclarative-tools` from Sailfish OS Chum:
+For full Wayland `xdg-shell` embedding on Sailfish OS Lipstick, install these packages from Sailfish OS Chum:
 ```bash
 zypper install opt-qt5-qtwayland opt-qt5-qtdeclarative-tools
 ```
