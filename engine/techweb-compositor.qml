@@ -135,7 +135,7 @@ WaylandCompositor {
 
     Timer {
         id: pollTimer
-        interval: 4000
+        interval: 2000
         repeat: true
         running: true
         onTriggered: compositor.pollState()

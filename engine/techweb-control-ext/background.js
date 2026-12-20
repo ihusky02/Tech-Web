@@ -1,0 +1,134 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Tech-Web MV3 Shell Bridge - Service Worker (no remote debugging port required) */
+importScripts("config.js");
+
+const BRIDGE = (typeof TECHWEB_BRIDGE_URL === "string" && TECHWEB_BRIDGE_URL)
+  ? TECHWEB_BRIDGE_URL
+  : "http://127.0.0.1:19223";
+
+let polling = false;
+
+async function postJson(path, body) {
+  try {
+    await fetch(BRIDGE + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    });
+  } catch (e) {
+    // Bridge may be restarting
+  }
+}
+
+async function pushTabsState() {
+  try {
+    const allTabs = await chrome.tabs.query({ currentWindow: true });
+    const active = allTabs.find((t) => t.active) || allTabs[0] || null;
+    const tabs = allTabs.map((t) => ({
+      id: String(t.id),
+      title: String(t.title || t.url || "Tab").slice(0, 60),
+      url: String(t.url || ""),
+      active: !!(active && t.id === active.id)
+    }));
+    await postJson("/ext/state", {
+      url: active ? String(active.url || "") : "",
+      title: active ? String(active.title || "Tech-Web") : "Tech-Web",
+      canGoBack: true,
+      canGoForward: true,
+      tabs
+    });
+  } catch (e) {
+    // Ignore transient query errors
+  }
+}
+
+async function getActiveTab() {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tabs && tabs.length ? tabs[0] : null;
+}
+
+async function executeCommand(cmd) {
+  if (!cmd || !cmd.action) return;
+  const tab = await getActiveTab();
+  try {
+    switch (cmd.action) {
+      case "navigate":
+        if (tab) {
+          await chrome.tabs.update(tab.id, { url: cmd.url });
+        } else {
+          await chrome.tabs.create({ url: cmd.url });
+        }
+        break;
+      case "back":
+        if (tab) await chrome.tabs.goBack(tab.id).catch(() => {});
+        break;
+      case "forward":
+        if (tab) await chrome.tabs.goForward(tab.id).catch(() => {});
+        break;
+      case "reload":
+        if (tab) await chrome.tabs.reload(tab.id);
+        break;
+      case "newtab":
+        await chrome.tabs.create({ url: cmd.url || "https://duckduckgo.com", active: true });
+        break;
+      case "switchtab":
+        if (cmd.id) await chrome.tabs.update(Number(cmd.id), { active: true });
+        break;
+      case "closetab":
+        if (cmd.id) await chrome.tabs.remove(Number(cmd.id));
+        break;
+      case "text":
+      case "key":
+      case "blur":
+        if (tab) {
+          await chrome.tabs.sendMessage(tab.id, cmd).catch(() => {});
+        }
+        break;
+    }
+  } catch (e) {
+    // Ignore command failures on restricted chrome:// tabs
+  }
+  await pushTabsState();
+}
+
+async function pollLoop() {
+  if (polling) return;
+  polling = true;
+  while (polling) {
+    try {
+      const resp = await fetch(BRIDGE + "/ext/poll", { cache: "no-store" });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && Array.isArray(data.commands)) {
+          for (const cmd of data.commands) {
+            await executeCommand(cmd);
+          }
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    } catch (e) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+}
+
+chrome.tabs.onUpdated.addListener((_id, info) => {
+  if (info.status || info.title || info.url) pushTabsState();
+});
+chrome.tabs.onActivated.addListener(() => pushTabsState());
+chrome.tabs.onCreated.addListener(() => pushTabsState());
+chrome.tabs.onRemoved.addListener(() => pushTabsState());
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg && msg.type === "focus") {
+    postJson("/ext/focus", {
+      focused: !!msg.focused,
+      placeholder: String(msg.placeholder || ""),
+      isPassword: !!msg.isPassword
+    });
+  }
+});
+
+pushTabsState();
+pollLoop();

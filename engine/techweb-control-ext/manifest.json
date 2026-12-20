@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Tech-Web Shell Bridge",
+  "version": "0.2.1",
+  "description": "Connects Tech-Web Sailfish OS mobile bottom bar and touch keyboard without remote debugging.",
+  "permissions": [
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

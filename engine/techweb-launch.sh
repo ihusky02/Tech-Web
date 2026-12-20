@@ -113,19 +113,27 @@ COMPOSITOR_PID=""
 BRIDGE_PID=""
 CHROME_PID=""
 
-# Compute deterministic loopback CDP & HTTP bridge ports per profile
+# Compute deterministic loopback HTTP bridge port per profile (no --remote-debugging-port)
 eval "$(python3 - "$SAFE_PROF" << 'PY'
 import hashlib, sys
 h = int(hashlib.md5(sys.argv[1].encode("utf-8")).hexdigest()[:4], 16)
-base = 19200 + (h % 350) * 2
-print(f"CDP_PORT={base}")
-print(f"BRIDGE_PORT={base + 1}")
+port = 19201 + (h % 350) * 2
+print(f"BRIDGE_PORT={port}")
 PY
 )"
 
 IS_WEBAPP_BOOL="false"
 if [ -n "$WEBAPP_ID" ]; then
     IS_WEBAPP_BOOL="true"
+fi
+
+# Prepare per-profile MV3 control extension copy pointing to this profile's loopback bridge
+EXT_DIR="${DATA_DIR}/ext-${SAFE_PROF}"
+if [ -d "${SCRIPT_DIR}/techweb-control-ext" ]; then
+    rm -rf "$EXT_DIR"
+    mkdir -p "$EXT_DIR"
+    cp -a "${SCRIPT_DIR}/techweb-control-ext/"* "$EXT_DIR/"
+    printf 'const TECHWEB_BRIDGE_URL = "http://127.0.0.1:%s";\n' "$BRIDGE_PORT" > "${EXT_DIR}/config.js"
 fi
 
 # Terminate any previous instance of THIS same profile cleanly so SingletonLock never blocks launch
@@ -162,9 +170,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Start local loopback HTTP->CDP bridge for touch bottom bar navigation, tabs & keyboard input
-if [ -f "${SCRIPT_DIR}/techweb-cdp-bridge.py" ]; then
-    python3 "${SCRIPT_DIR}/techweb-cdp-bridge.py" "$BRIDGE_PORT" "$CDP_PORT" >>"$LOG_FILE" 2>&1 &
+# Start local loopback HTTP control bridge for touch bottom bar, tabs & keyboard input (no CDP!)
+if [ -f "${SCRIPT_DIR}/techweb-control-bridge.py" ]; then
+    python3 "${SCRIPT_DIR}/techweb-control-bridge.py" "$BRIDGE_PORT" "$URL" "$TITLE" >>"$LOG_FILE" 2>&1 &
     BRIDGE_PID=$!
 fi
 
@@ -215,9 +223,12 @@ run_chromium_once() {
         ua_str="Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 TechWeb/0.1"
     fi
 
+    USE_PIVOT=0
+    if command -v pivot_root >/dev/null 2>&1; then
+        USE_PIVOT=1
+    fi
+
     set -- \
-        "--no-sandbox" \
-        "--test-type" \
         "--disable-dev-shm-usage" \
         "--ozone-platform=wayland" \
         "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService" \
@@ -234,12 +245,19 @@ run_chromium_once() {
         "--disable-notifications" \
         "--disable-background-media-suspend" \
         "--autoplay-policy=no-user-gesture-required" \
-        "--remote-debugging-port=${CDP_PORT}" \
-        "--remote-debugging-address=127.0.0.1" \
         "--renderer-process-limit=${RENDERER_LIMIT}" \
         "--js-flags=--max-old-space-size=${JS_HEAP_MB}" \
         "--user-agent=${ua_str}" \
         "--class=harbour-tech-web"
+
+    if [ "$USE_PIVOT" -ne 1 ]; then
+        # Fallback only for kernels/environments without pivot_root
+        set -- "$@" "--no-sandbox"
+    fi
+
+    if [ -f "${EXT_DIR}/manifest.json" ]; then
+        set -- "$@" "--load-extension=/techweb-ext"
+    fi
 
     case "$mode" in
         accelerated)
@@ -277,12 +295,19 @@ run_chromium_once() {
     unshare ${UNSHARE_RUN_ARGS} /bin/sh -c '
         set -e
         PATH=/usr/sbin:/sbin:/usr/bin:/bin
-        ROOTFS="$1"; HOST_RT="$2"; PROF="$3"; SOCK="$4"; shift 4
-        mkdir -p "$ROOTFS/techweb-profile" "$ROOTFS/run/techweb-rt" "$ROOTFS/run/pulse"
+        ROOTFS="$1"; HOST_RT="$2"; PROF="$3"; SOCK="$4"; EXT="$5"; PIVOT="$6"; shift 6
+        mount --make-rprivate / 2>/dev/null || true
+        mkdir -p "$ROOTFS/oldroot" "$ROOTFS/techweb-profile" "$ROOTFS/techweb-ext" "$ROOTFS/run/techweb-rt" "$ROOTFS/run/pulse"
+        if [ "$PIVOT" = "1" ]; then
+            mount --bind "$ROOTFS" "$ROOTFS"
+        fi
         mount --rbind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" || true
         mount --rbind /sys "$ROOTFS/sys" 2>/dev/null || true
         mount --rbind /dev "$ROOTFS/dev" 2>/dev/null || true
         mount --bind "$PROF" "$ROOTFS/techweb-profile"
+        if [ -d "$EXT" ]; then
+            mount --bind "$EXT" "$ROOTFS/techweb-ext"
+        fi
         mount --bind "$HOST_RT" "$ROOTFS/run/techweb-rt"
         if [ -d /run/display ]; then
             mkdir -p "$ROOTFS/run/display"
@@ -294,16 +319,31 @@ run_chromium_once() {
         fi
         CHROMIUM_BIN="/usr/lib/chromium/chromium"
         [ -x "$ROOTFS$CHROMIUM_BIN" ] || CHROMIUM_BIN="/usr/bin/chromium"
-        exec chroot "$ROOTFS" /usr/bin/env -i \
-            HOME=/techweb-profile \
-            PATH=/usr/local/bin:/usr/bin:/bin \
-            XDG_RUNTIME_DIR=/run/techweb-rt \
-            WAYLAND_DISPLAY="$SOCK" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/techweb-rt/dbus/user_bus_socket" \
-            PULSE_SERVER="unix:/run/techweb-rt/pulse/native" \
-            LANG=C.UTF-8 \
-            "$CHROMIUM_BIN" "$@"
-    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$@" >>"$LOG_FILE" 2>&1 &
+        if [ "$PIVOT" = "1" ]; then
+            cd "$ROOTFS"
+            pivot_root . oldroot
+            umount -l /oldroot 2>/dev/null || true
+            exec /usr/bin/env -i \
+                HOME=/techweb-profile \
+                PATH=/usr/local/bin:/usr/bin:/bin \
+                XDG_RUNTIME_DIR=/run/techweb-rt \
+                WAYLAND_DISPLAY="$SOCK" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/techweb-rt/dbus/user_bus_socket" \
+                PULSE_SERVER="unix:/run/techweb-rt/pulse/native" \
+                LANG=C.UTF-8 \
+                "$CHROMIUM_BIN" "$@"
+        else
+            exec chroot "$ROOTFS" /usr/bin/env -i \
+                HOME=/techweb-profile \
+                PATH=/usr/local/bin:/usr/bin:/bin \
+                XDG_RUNTIME_DIR=/run/techweb-rt \
+                WAYLAND_DISPLAY="$SOCK" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/techweb-rt/dbus/user_bus_socket" \
+                PULSE_SERVER="unix:/run/techweb-rt/pulse/native" \
+                LANG=C.UTF-8 \
+                "$CHROMIUM_BIN" "$@"
+        fi
+    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$EXT_DIR" "$USE_PIVOT" "$@" >>"$LOG_FILE" 2>&1 &
     CHROME_PID=$!
     printf "%s\n" "$CHROME_PID" >> "$PID_FILE"
     wait "$CHROME_PID"
