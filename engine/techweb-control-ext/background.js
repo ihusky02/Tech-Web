@@ -146,12 +146,15 @@ chrome.tabs.onCreated.addListener(() => pushTabsState());
 chrome.tabs.onRemoved.addListener(() => pushTabsState());
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "focus") {
+  if (!msg) return;
+  if (msg.type === "focus") {
     postJson("/ext/focus", {
       focused: !!msg.focused,
       placeholder: String(msg.placeholder || ""),
       isPassword: !!msg.isPassword
     });
+  } else if (msg.type === "nav") {
+    executeCommand({ action: msg.dir === "forward" ? "forward" : "back" });
   }
 });
 

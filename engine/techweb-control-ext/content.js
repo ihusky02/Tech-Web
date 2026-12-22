@@ -273,4 +273,105 @@
       lastStateKey = "0||0";
     }
   });
+
+  // Passive two-finger parallel horizontal swipe anywhere on page -> Back / Forward
+  // Distinguishes parallel swipe from pinch-to-zoom and never interferes with 1-finger scrolling.
+  if (window === window.top) {
+    let g2 = null;
+    let hudEl = null;
+
+    function showSwipeHud(dir) {
+      if (!hudEl) {
+        hudEl = document.createElement("div");
+        hudEl.style.cssText = [
+          "position:fixed",
+          "top:44%",
+          "left:50%",
+          "transform:translate(-50%,-50%)",
+          "z-index:2147483647",
+          "padding:10px 20px",
+          "border-radius:999px",
+          "background:rgba(14,28,51,0.92)",
+          "border:1.5px solid #00e5ff",
+          "color:#e8f6ff",
+          "font:600 15px/1.2 -apple-system,BlinkMacSystemFont,sans-serif",
+          "pointer-events:none",
+          "box-shadow:0 6px 24px rgba(0,0,0,0.45)"
+        ].join(";");
+        (document.documentElement || document.body).appendChild(hudEl);
+      }
+      hudEl.textContent = dir === "back" ? "‹  Wstecz" : "Dalej  ›";
+      hudEl.style.display = "block";
+    }
+
+    function hideSwipeHud() {
+      if (hudEl) {
+        hudEl.style.display = "none";
+      }
+    }
+
+    window.addEventListener("touchstart", (e) => {
+      if (e.touches && e.touches.length === 2) {
+        const t0 = e.touches[0], t1 = e.touches[1];
+        g2 = {
+          x0: t0.clientX, y0: t0.clientY,
+          x1: t1.clientX, y1: t1.clientY,
+          d0: Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY),
+          dir: ""
+        };
+      } else {
+        g2 = null;
+        hideSwipeHud();
+      }
+    }, { capture: true, passive: true });
+
+    window.addEventListener("touchmove", (e) => {
+      if (!g2 || !e.touches || e.touches.length !== 2) return;
+      const t0 = e.touches[0], t1 = e.touches[1];
+      const dx0 = t0.clientX - g2.x0;
+      const dy0 = t0.clientY - g2.y0;
+      const dx1 = t1.clientX - g2.x1;
+      const dy1 = t1.clientY - g2.y1;
+      const avgDx = (dx0 + dx1) * 0.5;
+      const avgDy = (dy0 + dy1) * 0.5;
+      const d1 = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const distDelta = Math.abs(d1 - g2.d0);
+
+      // Parallel check: both fingers move same horizontal direction, not pinching, horizontal dominates
+      const sameDir = (dx0 > 18 && dx1 > 18) || (dx0 < -18 && dx1 < -18);
+      const notPinch = distDelta < Math.max(42, Math.abs(avgDx) * 0.55);
+      const horizontal = Math.abs(avgDx) > Math.abs(avgDy) * 1.45;
+
+      if (sameDir && notPinch && horizontal && Math.abs(avgDx) >= 52) {
+        g2.dir = avgDx > 0 ? "back" : "forward";
+        showSwipeHud(g2.dir);
+      } else {
+        g2.dir = "";
+        hideSwipeHud();
+      }
+    }, { capture: true, passive: true });
+
+    const finishTwoFinger = () => {
+      if (g2 && g2.dir) {
+        const dir = g2.dir;
+        g2 = null;
+        hideSwipeHud();
+        try {
+          chrome.runtime.sendMessage({ type: "nav", dir });
+        } catch (e) {
+          if (dir === "back") history.back();
+          else history.forward();
+        }
+      } else {
+        g2 = null;
+        hideSwipeHud();
+      }
+    };
+
+    window.addEventListener("touchend", finishTwoFinger, { capture: true, passive: true });
+    window.addEventListener("touchcancel", () => {
+      g2 = null;
+      hideSwipeHud();
+    }, { capture: true, passive: true });
+  }
 })();

@@ -41,6 +41,7 @@ WaylandCompositor {
     property int lastUiVer: 0
     property string pendingOtpCode: ""
     property string pendingOtpSender: ""
+    property string gesturePreview: ""
 
     function displayHost(u) {
         if (!u) return currentTitle || "Tech-Web"
@@ -860,7 +861,36 @@ WaylandCompositor {
                 }
             }
 
-            // 6. Bottom Thumb Navigation Bar (Browser & WebApp modes)
+            // 6. Gesture Feedback Pill (shown while swiping on bottom bar)
+            Rectangle {
+                id: gestureHud
+                z: 80
+                visible: compositor.gesturePreview.length > 0 && !compositor.addressSheetOpen && !compositor.webInputOpen
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: bottomNavBar.top
+                anchors.bottomMargin: 12 * hostWin.s
+                width: gestureHudLabel.implicitWidth + 32 * hostWin.s
+                height: 38 * hostWin.s
+                radius: 19 * hostWin.s
+                color: "#e60e1c33"
+                border.color: "#00e5ff"
+                border.width: Math.max(2, Math.round(hostWin.s * 0.6))
+
+                Text {
+                    id: gestureHudLabel
+                    anchors.centerIn: parent
+                    text: compositor.gesturePreview === "back"
+                          ? "‹  Wstecz"
+                          : (compositor.gesturePreview === "forward"
+                             ? "Dalej  ›"
+                             : "▲  Karty i zakładki")
+                    color: "#e8f6ff"
+                    font.pixelSize: 14 * hostWin.s
+                    font.bold: true
+                }
+            }
+
+            // 6b. Bottom Thumb Navigation Bar (Gesture-first: swipe bar for Back/Forward/Tabs)
             Rectangle {
                 id: bottomNavBar
                 z: 30
@@ -879,64 +909,40 @@ WaylandCompositor {
                     color: "#1e304d"
                 }
 
-                // Browser Mode Thumb Bar
+                // Subtle gesture-swipe handle cue at top center of bar
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.topMargin: Math.max(3, Math.round(hostWin.s * 1.5))
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: 28 * hostWin.s
+                    height: Math.max(2, Math.round(hostWin.s * 1.0))
+                    radius: height / 2
+                    color: "#334d75"
+                }
+
+                // Gesture-First Browser & Shared WebApp Thumb Bar (no < > arrows)
                 Row {
                     visible: !compositor.isWebApp
                     anchors.fill: parent
-                    anchors.leftMargin: 6 * hostWin.s
+                    anchors.leftMargin: 10 * hostWin.s
                     anchors.rightMargin: 6 * hostWin.s
-                    spacing: 4 * hostWin.s
+                    spacing: 6 * hostWin.s
 
-                    // Back
+                    // Wide Tappable & Swipeable URL Pill (right = Back, left = Forward, up = Tabs/Bookmarks)
                     Rectangle {
-                        width: 44 * hostWin.s
-                        height: parent.height
-                        color: "transparent"
-                        Text {
-                            anchors.centerIn: parent
-                            text: "‹"
-                            color: compositor.canGoBack ? "#ffffff" : "#445c80"
-                            font.pixelSize: 28 * hostWin.s
-                            font.bold: true
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: compositor.bridgeRequest("POST", "/back", {}, function() { compositor.pollState() })
-                        }
-                    }
-
-                    // Forward
-                    Rectangle {
-                        width: 38 * hostWin.s
-                        height: parent.height
-                        color: "transparent"
-                        Text {
-                            anchors.centerIn: parent
-                            text: "›"
-                            color: compositor.canGoForward ? "#ffffff" : "#445c80"
-                            font.pixelSize: 28 * hostWin.s
-                            font.bold: true
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: compositor.bridgeRequest("POST", "/forward", {}, function() { compositor.pollState() })
-                        }
-                    }
-
-                    // Tappable URL / Search Pill (right under thumb!)
-                    Rectangle {
-                        width: parent.width - 178 * hostWin.s
+                        id: urlBarPill
+                        width: parent.width - 96 * hostWin.s
                         height: 40 * hostWin.s
                         anchors.verticalCenter: parent.verticalCenter
                         radius: 20 * hostWin.s
-                        color: "#16243d"
-                        border.color: "#243b61"
-                        border.width: Math.max(1, Math.round(hostWin.s * 0.4))
+                        color: compositor.gesturePreview.length > 0 ? "#1b3154" : "#16243d"
+                        border.color: compositor.gesturePreview.length > 0 ? "#00e5ff" : "#243b61"
+                        border.width: Math.max(1, Math.round(hostWin.s * 0.5))
 
                         Row {
                             anchors.fill: parent
-                            anchors.leftMargin: 12 * hostWin.s
-                            anchors.rightMargin: 12 * hostWin.s
+                            anchors.leftMargin: 14 * hostWin.s
+                            anchors.rightMargin: 14 * hostWin.s
                             spacing: 6 * hostWin.s
 
                             Text {
@@ -956,14 +962,61 @@ WaylandCompositor {
                         }
 
                         MouseArea {
+                            id: urlGestureArea
                             anchors.fill: parent
-                            onClicked: {
-                                compositor.drawerOpen = false
-                                compositor.webInputOpen = false
-                                compositor.addressSheetOpen = true
-                                urlInput.text = compositor.currentUrl
-                                urlInput.forceActiveFocus()
-                                urlInput.selectAll()
+                            property real startX: 0
+                            property real startY: 0
+                            property bool dragged: false
+
+                            onPressed: {
+                                startX = mouse.x
+                                startY = mouse.y
+                                dragged = false
+                                compositor.gesturePreview = ""
+                            }
+
+                            onPositionChanged: {
+                                var dx = mouse.x - startX
+                                var dy = mouse.y - startY
+                                var thresh = 26 * hostWin.s
+                                if (Math.abs(dx) > 10 * hostWin.s || Math.abs(dy) > 10 * hostWin.s) {
+                                    dragged = true
+                                }
+                                if (dy < -thresh && Math.abs(dy) > Math.abs(dx) * 1.15) {
+                                    compositor.gesturePreview = "drawer"
+                                } else if (dx > thresh && Math.abs(dx) > Math.abs(dy) * 1.15) {
+                                    compositor.gesturePreview = "back"
+                                } else if (dx < -thresh && Math.abs(dx) > Math.abs(dy) * 1.15) {
+                                    compositor.gesturePreview = "forward"
+                                } else {
+                                    compositor.gesturePreview = ""
+                                }
+                            }
+
+                            onReleased: {
+                                var act = compositor.gesturePreview
+                                compositor.gesturePreview = ""
+                                if (act === "back") {
+                                    compositor.drawerOpen = false
+                                    compositor.bridgeRequest("POST", "/back", {}, function() { compositor.pollState() })
+                                } else if (act === "forward") {
+                                    compositor.drawerOpen = false
+                                    compositor.bridgeRequest("POST", "/forward", {}, function() { compositor.pollState() })
+                                } else if (act === "drawer") {
+                                    compositor.pollState()
+                                    compositor.drawerOpen = !compositor.drawerOpen
+                                } else if (!dragged) {
+                                    compositor.drawerOpen = false
+                                    compositor.webInputOpen = false
+                                    compositor.addressSheetOpen = true
+                                    urlInput.text = compositor.currentUrl
+                                    urlInput.forceActiveFocus()
+                                    urlInput.selectAll()
+                                }
+                            }
+
+                            onCanceled: {
+                                compositor.gesturePreview = ""
                             }
                         }
                     }
