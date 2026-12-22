@@ -84,8 +84,9 @@ render_scale = 2 if ui_scale >= 2 else 1
 dip_w = max(320, int(round(w / ui_scale)))
 dip_h = max(480, int(round(h / ui_scale)))
 ram_mb = int(cfg.get("ramTotalMb", 4096))
-renderer_limit = 2 if ram_mb < 3500 else (3 if ram_mb < 6000 else 5)
-js_heap = 256 if ram_mb < 3500 else (384 if ram_mb < 6000 else 512)
+ram_avail = int(cfg.get("ramAvailMb", 1500))
+renderer_limit = 2 if (ram_mb < 3500 or ram_avail < 1800) else (3 if ram_mb < 6000 else 5)
+js_heap = 256 if (ram_mb < 3500 or ram_avail < 1800) else (384 if ram_mb < 6000 else 512)
 print(f"RESOLVED_GPU={shlex.quote(gpu)}")
 print(f"RESOLVED_SCALE={shlex.quote(scale)}")
 print(f"RESOLVED_UI_SCALE={ui_scale}")
@@ -265,9 +266,14 @@ run_chromium_once() {
     fi
 
     set -- \
-        "--disable-dev-shm-usage" \
         "--ozone-platform=wayland" \
         "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService" \
+        "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,OnDeviceModel" \
+        "--disable-background-networking" \
+        "--disable-component-update" \
+        "--disable-domain-reliability" \
+        "--disable-sync" \
+        "--disk-cache-size=52428800" \
         "--enable-viewport" \
         "--enable-smooth-scrolling" \
         "--num-raster-threads=4" \
@@ -285,6 +291,10 @@ run_chromium_once() {
         "--js-flags=--max-old-space-size=${JS_HEAP_MB}" \
         "--user-agent=${ua_str}" \
         "--class=harbour-tech-web"
+
+    if [ ! -w /dev/shm ]; then
+        set -- "$@" "--disable-dev-shm-usage"
+    fi
 
     if [ "$USE_PIVOT" -ne 1 ]; then
         # Fallback only for kernels/environments without pivot_root
@@ -340,6 +350,9 @@ run_chromium_once() {
         mount --rbind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" || true
         mount --rbind /sys "$ROOTFS/sys" 2>/dev/null || true
         mount --rbind /dev "$ROOTFS/dev" 2>/dev/null || true
+        if [ -d /tmp ]; then
+            mount --bind /tmp "$ROOTFS/tmp" 2>/dev/null || true
+        fi
         mount --bind "$PROF" "$ROOTFS/techweb-profile"
         if [ -d "$EXT" ]; then
             mount --bind "$EXT" "$ROOTFS/techweb-ext"

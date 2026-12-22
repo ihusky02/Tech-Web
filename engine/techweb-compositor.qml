@@ -38,6 +38,7 @@ WaylandCompositor {
     property string activeFieldPlaceholder: ""
     property bool activeFieldIsPassword: false
     property int lastRaiseSeq: 0
+    property int lastUiVer: 0
     property string pendingOtpCode: ""
     property string pendingOtpSender: ""
 
@@ -69,6 +70,62 @@ WaylandCompositor {
         xhr.send(payload ? JSON.stringify(payload) : null)
     }
 
+    function applySnapshot(snap) {
+        if (!snap || !snap.ok) return
+        if (snap.ver) compositor.lastUiVer = snap.ver
+        var st = snap.state
+        if (st && st.ok) {
+            if (st.url) compositor.currentUrl = st.url
+            if (st.title) compositor.currentTitle = st.title
+            compositor.canGoBack = !!st.canGoBack
+            compositor.canGoForward = !!st.canGoForward
+            if (st.tabs) compositor.openTabs = st.tabs
+            if (st.raiseSeq && st.raiseSeq > compositor.lastRaiseSeq) {
+                compositor.lastRaiseSeq = st.raiseSeq
+                hostWin.visible = false
+                raiseShowTimer.restart()
+            }
+        }
+        var fc = snap.focus
+        if (fc && fc.ok && !addressSheetOpen && !drawerOpen) {
+            var nowFocused = !!fc.focused
+            if (nowFocused && !compositor.lastWebInputFocused && !compositor.webInputOpen) {
+                compositor.activeFieldPlaceholder = fc.placeholder || ""
+                compositor.activeFieldIsPassword = !!fc.isPassword
+                compositor.webInputOpen = true
+            }
+            compositor.lastWebInputFocused = nowFocused
+        }
+        var otp = snap.otp
+        if (otp && otp.ok && otp.hasOtp && otp.code && /^[0-9]{4,8}$/.test(String(otp.code))) {
+            compositor.pendingOtpCode = String(otp.code)
+            compositor.pendingOtpSender = String(otp.sender || "SMS")
+        } else {
+            compositor.pendingOtpCode = ""
+            compositor.pendingOtpSender = ""
+        }
+    }
+
+    function startUiEventLongPoll() {
+        if (bridgePort <= 0) return
+        var xhr = new XMLHttpRequest()
+        xhr.open("GET", "http://127.0.0.1:" + bridgePort + "/ui/events?since=" + compositor.lastUiVer, true)
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE) {
+                if (xhr.status === 200) {
+                    try {
+                        compositor.applySnapshot(JSON.parse(xhr.responseText || "{}"))
+                    } catch (e) {}
+                    uiRetryTimer.interval = 30
+                } else {
+                    uiRetryTimer.interval = 700
+                }
+                uiRetryTimer.restart()
+            }
+        }
+        xhr.send(null)
+    }
+
     function pollState() {
         bridgeRequest("GET", "/state", null, function(st) {
             if (st && st.ok) {
@@ -77,11 +134,6 @@ WaylandCompositor {
                 compositor.canGoBack = !!st.canGoBack
                 compositor.canGoForward = !!st.canGoForward
                 if (st.tabs) compositor.openTabs = st.tabs
-                if (st.raiseSeq && st.raiseSeq > compositor.lastRaiseSeq) {
-                    compositor.lastRaiseSeq = st.raiseSeq
-                    hostWin.visible = false
-                    raiseShowTimer.restart()
-                }
             }
         })
     }
@@ -100,10 +152,7 @@ WaylandCompositor {
         addressSheetOpen = false
         drawerOpen = false
         webInputOpen = false
-        Qt.inputMethod.hide()
-        bridgeRequest("POST", "/navigate", { "url": cleaned }, function() {
-            pollTimer.restart()
-        })
+        bridgeRequest("POST", "/navigate", { "url": cleaned }, null)
     }
 
     function closeAllOverlays() {
@@ -115,30 +164,6 @@ WaylandCompositor {
             lastWebInputFocused = false
             bridgeRequest("POST", "/blur", {}, null)
         }
-    }
-
-    function pollWebFocus() {
-        if (!addressSheetOpen && !drawerOpen) {
-            bridgeRequest("GET", "/focus", null, function(res) {
-                if (!res || !res.ok) return
-                var nowFocused = !!res.focused
-                if (nowFocused && !compositor.lastWebInputFocused && !compositor.webInputOpen) {
-                    compositor.activeFieldPlaceholder = res.placeholder || ""
-                    compositor.activeFieldIsPassword = !!res.isPassword
-                    compositor.webInputOpen = true
-                }
-                compositor.lastWebInputFocused = nowFocused
-            })
-        }
-        bridgeRequest("GET", "/otp", null, function(res) {
-            if (res && res.ok && res.hasOtp && res.code && /^[0-9]{4,8}$/.test(String(res.code))) {
-                compositor.pendingOtpCode = String(res.code)
-                compositor.pendingOtpSender = String(res.sender || "SMS")
-            } else {
-                compositor.pendingOtpCode = ""
-                compositor.pendingOtpSender = ""
-            }
-        })
     }
 
     function consumePendingOtp() {
@@ -173,19 +198,11 @@ WaylandCompositor {
     }
 
     Timer {
-        id: pollTimer
-        interval: 900
-        repeat: true
-        running: true
-        onTriggered: compositor.pollState()
-    }
-
-    Timer {
-        id: focusPollTimer
+        id: uiRetryTimer
         interval: 400
-        repeat: true
-        running: !compositor.addressSheetOpen && !compositor.drawerOpen
-        onTriggered: compositor.pollWebFocus()
+        repeat: false
+        running: true
+        onTriggered: compositor.startUiEventLongPoll()
     }
 
     Timer {
@@ -193,10 +210,7 @@ WaylandCompositor {
         interval: 1200
         repeat: false
         running: true
-        onTriggered: {
-            compositor.loadBookmarks()
-            compositor.pollState()
-        }
+        onTriggered: compositor.loadBookmarks()
     }
 
     WaylandOutput {
@@ -220,7 +234,7 @@ WaylandCompositor {
             readonly property int inputDockHeight: compositor.addressSheetOpen
                 ? Math.round(62 * s)
                 : (compositor.webInputOpen ? Math.round(44 * s) : 0)
-            readonly property int keyboardHeight: touchKeyboard.visible ? touchKeyboard.height : 0
+            readonly property int keyboardHeight: (compositor.addressSheetOpen || compositor.webInputOpen) ? Math.round(236 * s) : 0
             readonly property int viewportHeight: Math.max(
                 Math.round(240 * s),
                 height - navBarHeight - (compositor.webInputOpen ? (inputDockHeight + keyboardHeight) : 0)
@@ -544,7 +558,7 @@ WaylandCompositor {
                 z: 60
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.bottom: touchKeyboard.visible ? touchKeyboard.top : parent.bottom
+                anchors.bottom: (compositor.addressSheetOpen || compositor.webInputOpen) ? touchKeyboardLoader.top : parent.bottom
                 height: addrCol.implicitHeight + 22 * hostWin.s
                 color: "#0e1729"
                 visible: compositor.addressSheetOpen
@@ -687,7 +701,7 @@ WaylandCompositor {
                 z: 60
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.bottom: touchKeyboard.visible ? touchKeyboard.top : parent.bottom
+                anchors.bottom: (compositor.addressSheetOpen || compositor.webInputOpen) ? touchKeyboardLoader.top : parent.bottom
                 height: 44 * hostWin.s
                 color: "#0e1729"
                 visible: compositor.webInputOpen
@@ -772,7 +786,14 @@ WaylandCompositor {
                         }
                         MouseArea {
                             anchors.fill: parent
-                            onClicked: touchKeyboard.doSubmit()
+                            onClicked: {
+                                if (touchKeyboardLoader.item) {
+                                    touchKeyboardLoader.item.doSubmit()
+                                } else {
+                                    compositor.bridgeRequest("POST", "/key", { "key": "Enter" }, null)
+                                    compositor.closeAllOverlays()
+                                }
+                            }
                         }
                     }
                 }
@@ -1114,16 +1135,24 @@ WaylandCompositor {
                 }
             }
 
-            // 7. Built-in Pure-QML Touch Keyboard with 280ms Long-Press Polish Diacritics
-            Rectangle {
-                id: touchKeyboard
+            // 7. Lazy-loaded Pure-QML Touch Keyboard (zero scene-graph overhead when closed!)
+            Loader {
+                id: touchKeyboardLoader
                 z: 100
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                height: Math.round(236 * hostWin.s)
-                visible: compositor.addressSheetOpen || compositor.webInputOpen
-                color: "#0a111f"
+                height: active ? Math.round(236 * hostWin.s) : 0
+                active: compositor.addressSheetOpen || compositor.webInputOpen
+                sourceComponent: touchKeyboardComponent
+            }
+
+            Component {
+                id: touchKeyboardComponent
+                Rectangle {
+                    id: touchKeyboard
+                    anchors.fill: parent
+                    color: "#0a111f"
 
                 property string kbMode: "abc" // "abc", "sym"
                 property bool shiftOn: false
@@ -1551,6 +1580,7 @@ WaylandCompositor {
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -1561,6 +1591,7 @@ WaylandCompositor {
         ShellSurfaceItem {
             id: shellItem
             anchors.fill: parent
+            smooth: true
             sizeFollowsSurface: false
             inputEventsEnabled: true
             touchEventsEnabled: true

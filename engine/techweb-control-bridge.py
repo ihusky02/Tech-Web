@@ -110,6 +110,8 @@ class ControlState:
     def __init__(self, initial_url: str = "", initial_title: str = "Tech-Web") -> None:
         self.lock = threading.Lock()
         self.cmd_cond = threading.Condition(self.lock)
+        self.ui_cond = threading.Condition(self.lock)
+        self.ui_ver = 1
         self.commands: List[Dict[str, Any]] = []
         self.state: Dict[str, Any] = {
             "ok": True,
@@ -127,6 +129,49 @@ class ControlState:
             "isPassword": False,
             "seq": 0,
         }
+        self._last_otp_sig = ""
+        self._otp_cached: Dict[str, Any] = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
+        t = threading.Thread(target=self._otp_watcher_loop, daemon=True)
+        t.start()
+
+    def _notify_ui_locked(self) -> None:
+        self.ui_ver += 1
+        self.ui_cond.notify_all()
+
+    def _otp_watcher_loop(self) -> None:
+        """Watch FishMessage OTP file off the UI thread and wake long-poll immediately on change."""
+        while True:
+            otp = read_validated_otp()
+            if otp:
+                sig = f"{otp['code']}|{otp['sender']}|{otp['ts']}"
+                obj: Dict[str, Any] = {"ok": True, "hasOtp": True, **otp}
+            else:
+                sig = ""
+                obj = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
+            with self.lock:
+                if sig != self._last_otp_sig:
+                    self._last_otp_sig = sig
+                    self._otp_cached = obj
+                    self._notify_ui_locked()
+            time.sleep(0.75)
+
+    def wait_ui_snapshot(self, since_ver: int, timeout: float = 25.0) -> Dict[str, Any]:
+        with self.ui_cond:
+            if since_ver >= self.ui_ver:
+                self.ui_cond.wait(timeout=timeout)
+            return {
+                "ok": True,
+                "ver": self.ui_ver,
+                "state": dict(self.state),
+                "focus": dict(self.focus),
+                "otp": dict(self._otp_cached),
+            }
+
+    def clear_otp_cache(self) -> None:
+        with self.lock:
+            self._last_otp_sig = ""
+            self._otp_cached = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
+            self._notify_ui_locked()
 
     def push_command(self, cmd: Dict[str, Any]) -> None:
         with self.cmd_cond:
@@ -154,11 +199,13 @@ class ControlState:
                 "tabs": data.get("tabs") if isinstance(data.get("tabs"), list) else [],
                 "raiseSeq": int(self.state.get("raiseSeq") or 0),
             }
+            self._notify_ui_locked()
 
     def bump_raise(self) -> int:
         with self.lock:
             nxt = int(self.state.get("raiseSeq") or 0) + 1
             self.state["raiseSeq"] = nxt
+            self._notify_ui_locked()
             return nxt
 
     def update_focus(self, data: Dict[str, Any]) -> None:
@@ -171,6 +218,7 @@ class ControlState:
                 "isPassword": bool(data.get("isPassword")),
                 "seq": seq,
             }
+            self._notify_ui_locked()
 
     def get_state(self) -> Dict[str, Any]:
         with self.lock:
@@ -211,8 +259,16 @@ def make_handler(ctrl: ControlState):
             self._send_json({"ok": True})
 
         def do_GET(self) -> None:
-            path = urllib.parse.urlparse(self.path).path
-            if path == "/state":
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path == "/ui/events":
+                qs = urllib.parse.parse_qs(parsed.query)
+                try:
+                    since = int((qs.get("since") or ["0"])[0])
+                except Exception:
+                    since = 0
+                self._send_json(ctrl.wait_ui_snapshot(since, timeout=25.0))
+            elif path == "/state":
                 self._send_json(ctrl.get_state())
             elif path == "/focus":
                 self._send_json(ctrl.get_focus())
@@ -279,6 +335,7 @@ def make_handler(ctrl: ControlState):
             elif path == "/otp/consume":
                 otp = read_validated_otp()
                 _unlink_otp_safely()
+                ctrl.clear_otp_cache()
                 if otp and _OTP_STRICT_RE.fullmatch(otp["code"]):
                     ctrl.push_command({"action": "otp", "code": otp["code"]})
                     self._send_json({"ok": True, "code": otp["code"]})
@@ -286,6 +343,7 @@ def make_handler(ctrl: ControlState):
                     self._send_json({"ok": False, "error": "no_valid_otp"})
             elif path == "/otp/dismiss":
                 _unlink_otp_safely()
+                ctrl.clear_otp_cache()
                 self._send_json({"ok": True})
             elif path == "/newtab":
                 ctrl.push_command({"action": "newtab", "url": _normalize_url(str(body.get("url") or "https://duckduckgo.com"))})
