@@ -131,5 +131,18 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 });
 
+chrome.runtime.onConnect.addListener((port) => {
+  if (port && port.name === "techweb-keepalive") {
+    pollLoop();
+  }
+});
+
+if (chrome.alarms) {
+  chrome.alarms.create("techweb-keepalive", { periodInMinutes: 0.4 });
+  chrome.alarms.onAlarm.addListener(() => {
+    pollLoop();
+  });
+}
+
 pushTabsState();
 pollLoop();

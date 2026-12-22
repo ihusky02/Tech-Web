@@ -79,8 +79,8 @@ WaylandCompositor {
                 if (st.tabs) compositor.openTabs = st.tabs
                 if (st.raiseSeq && st.raiseSeq > compositor.lastRaiseSeq) {
                     compositor.lastRaiseSeq = st.raiseSeq
-                    hostWin.raise()
-                    hostWin.requestActivate()
+                    hostWin.visible = false
+                    raiseShowTimer.restart()
                 }
             }
         })
@@ -163,8 +163,18 @@ WaylandCompositor {
     }
 
     Timer {
+        id: raiseShowTimer
+        interval: 80
+        repeat: false
+        onTriggered: {
+            hostWin.visible = true
+            compositor.syncToplevelSize()
+        }
+    }
+
+    Timer {
         id: pollTimer
-        interval: 2000
+        interval: 900
         repeat: true
         running: true
         onTriggered: compositor.pollState()

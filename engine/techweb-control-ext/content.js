@@ -57,6 +57,17 @@
   window.addEventListener("click", () => setTimeout(reportFocus, 60), true);
   window.addEventListener("touchend", () => setTimeout(reportFocus, 80), true);
 
+  // Keep MV3 service worker responsive while a tab is open (re-establishes on SW restart)
+  (function keepAlivePort() {
+    if (window !== window.top) return;
+    try {
+      const p = chrome.runtime.connect({ name: "techweb-keepalive" });
+      p.onDisconnect.addListener(() => setTimeout(keepAlivePort, 1500));
+    } catch (e) {
+      setTimeout(keepAlivePort, 3000);
+    }
+  })();
+
   function setNativeValue(el, val) {
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
