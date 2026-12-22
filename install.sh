@@ -41,6 +41,13 @@ cp -a "${APP_DIR}/python/"* "/usr/share/${APP_NAME}/python/"
 cp -a "${APP_DIR}/engine/"* "/usr/share/${APP_NAME}/engine/"
 cp -a "${APP_DIR}/VERSION" "/usr/share/${APP_NAME}/VERSION"
 cp -a "${APP_DIR}/${APP_NAME}.desktop" "/usr/share/applications/${APP_NAME}.desktop"
+if [ -f "${APP_DIR}/${APP_NAME}-view.desktop" ]; then
+    cp -a "${APP_DIR}/${APP_NAME}-view.desktop" "/usr/share/applications/${APP_NAME}-view.desktop"
+    chmod 0644 "/usr/share/applications/${APP_NAME}-view.desktop"
+fi
+if [ -x /opt/qt5/bin/qmlscene ]; then
+    ln -sf /opt/qt5/bin/qmlscene "/usr/bin/${APP_NAME}-view"
+fi
 
 for sz in 86 108 128 172; do
     if [ -f "${APP_DIR}/icons/${APP_NAME}-${sz}.png" ]; then

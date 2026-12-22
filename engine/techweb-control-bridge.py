@@ -11,10 +11,88 @@ import http.server
 import json
 import os
 import re
+import stat
 import sys
 import threading
+import time
 import urllib.parse
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+OTP_HANDOFF_PATH = os.path.expanduser("~/.local/share/harbour-fishmessage/otp_handoff.json")
+OTP_MAX_BYTES = 512
+OTP_MAX_TTL_SECONDS = 120
+_OTP_STRICT_RE = re.compile(r"^[0-9]{4,8}$")
+_OTP_SENDER_CLEAN_RE = re.compile(r"[^A-Za-z0-9 ._-]+")
+
+
+def _unlink_otp_safely() -> None:
+    try:
+        if os.path.lexists(OTP_HANDOFF_PATH):
+            os.unlink(OTP_HANDOFF_PATH)
+    except OSError:
+        pass
+
+
+def read_validated_otp() -> Optional[Dict[str, Any]]:
+    """Read and strictly validate FishMessage OTP handoff (defense-in-depth).
+
+    Rejects symlinks, foreign UIDs, oversized files, expired TTLs, and ANY
+    character outside ^[0-9]{4,8}$.
+    """
+    try:
+        st = os.lstat(OTP_HANDOFF_PATH)
+    except OSError:
+        return None
+
+    # Reject symlinks, special files, foreign owners, or oversized payloads
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return None
+    if st.st_uid != os.getuid():
+        return None
+    if st.st_size <= 0 or st.st_size > OTP_MAX_BYTES:
+        _unlink_otp_safely()
+        return None
+
+    try:
+        with open(OTP_HANDOFF_PATH, "rb") as f:
+            raw = f.read(OTP_MAX_BYTES + 1)
+        if len(raw) > OTP_MAX_BYTES:
+            _unlink_otp_safely()
+            return None
+        data = json.loads(raw.decode("ascii"))
+    except Exception:
+        _unlink_otp_safely()
+        return None
+
+    if not isinstance(data, dict) or data.get("v") != 1:
+        _unlink_otp_safely()
+        return None
+
+    code = data.get("code")
+    if not isinstance(code, str) or not _OTP_STRICT_RE.fullmatch(code):
+        _unlink_otp_safely()
+        return None
+
+    try:
+        ts = int(data.get("ts") or 0)
+        ttl = min(OTP_MAX_TTL_SECONDS, max(10, int(data.get("ttl") or OTP_MAX_TTL_SECONDS)))
+    except Exception:
+        _unlink_otp_safely()
+        return None
+
+    now = int(time.time())
+    age = now - ts
+    if age < -10 or age > ttl:
+        _unlink_otp_safely()
+        return None
+
+    sender = _OTP_SENDER_CLEAN_RE.sub("", str(data.get("sender") or "")).strip()[:24] or "SMS"
+    return {
+        "code": code,
+        "sender": sender,
+        "ts": ts,
+        "remainingSec": max(0, ttl - max(0, age)),
+    }
 
 
 def _normalize_url(raw: str) -> str:
@@ -40,6 +118,7 @@ class ControlState:
             "canGoBack": True,
             "canGoForward": False,
             "tabs": [],
+            "raiseSeq": 0,
         }
         self.focus: Dict[str, Any] = {
             "ok": True,
@@ -73,7 +152,14 @@ class ControlState:
                 "canGoBack": bool(data.get("canGoBack", True)),
                 "canGoForward": bool(data.get("canGoForward", False)),
                 "tabs": data.get("tabs") if isinstance(data.get("tabs"), list) else [],
+                "raiseSeq": int(self.state.get("raiseSeq") or 0),
             }
+
+    def bump_raise(self) -> int:
+        with self.lock:
+            nxt = int(self.state.get("raiseSeq") or 0) + 1
+            self.state["raiseSeq"] = nxt
+            return nxt
 
     def update_focus(self, data: Dict[str, Any]) -> None:
         with self.lock:
@@ -130,6 +216,12 @@ def make_handler(ctrl: ControlState):
                 self._send_json(ctrl.get_state())
             elif path == "/focus":
                 self._send_json(ctrl.get_focus())
+            elif path == "/otp":
+                otp = read_validated_otp()
+                if otp:
+                    self._send_json({"ok": True, "hasOtp": True, **otp})
+                else:
+                    self._send_json({"ok": True, "hasOtp": False, "code": "", "sender": ""})
             elif path == "/ext/poll":
                 cmds = ctrl.poll_commands(timeout=15.0)
                 self._send_json({"ok": True, "commands": cmds})
@@ -180,6 +272,20 @@ def make_handler(ctrl: ControlState):
             elif path == "/blur":
                 ctrl.push_command({"action": "blur"})
                 ctrl.update_focus({"focused": False, "placeholder": "", "isPassword": False})
+                self._send_json({"ok": True})
+            elif path == "/raise":
+                seq = ctrl.bump_raise()
+                self._send_json({"ok": True, "raiseSeq": seq})
+            elif path == "/otp/consume":
+                otp = read_validated_otp()
+                _unlink_otp_safely()
+                if otp and _OTP_STRICT_RE.fullmatch(otp["code"]):
+                    ctrl.push_command({"action": "otp", "code": otp["code"]})
+                    self._send_json({"ok": True, "code": otp["code"]})
+                else:
+                    self._send_json({"ok": False, "error": "no_valid_otp"})
+            elif path == "/otp/dismiss":
+                _unlink_otp_safely()
                 self._send_json({"ok": True})
             elif path == "/newtab":
                 ctrl.push_command({"action": "newtab", "url": _normalize_url(str(body.get("url") or "https://duckduckgo.com"))})

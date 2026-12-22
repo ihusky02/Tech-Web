@@ -169,10 +169,85 @@
     }
   }
 
+  function findOtpInput(preferred) {
+    if (preferred && isEditable(preferred) && preferred.offsetParent !== null) {
+      return preferred;
+    }
+    const selectors = [
+      "input[autocomplete='one-time-code']",
+      "input[name='totpPin']",
+      "input[id='idvPin']",
+      "input[id='totpPin']",
+      "input[inputmode='numeric']",
+      "input[type='tel']",
+      "input[name*='otp' i]",
+      "input[name*='code' i]",
+      "input[name*='pin' i]",
+      "input[id*='otp' i]",
+      "input[id*='code' i]",
+      "input[id*='pin' i]"
+    ];
+    for (let i = 0; i < selectors.length; i++) {
+      const cand = document.querySelector(selectors[i]);
+      if (cand && isEditable(cand) && cand.offsetParent !== null) {
+        return cand;
+      }
+    }
+    return preferred || null;
+  }
+
+  function fillOtpCode(code, preferred) {
+    // 3rd defense-in-depth layer: strictly 4-8 ASCII digits only
+    if (typeof code !== "string" || !/^[0-9]{4,8}$/.test(code)) return;
+    const target = findOtpInput(preferred);
+    if (!target) return;
+
+    // Support split single-digit OTP boxes (e.g. 6 inputs with maxLength === 1)
+    if (target.tagName === "INPUT" && target.maxLength === 1) {
+      const boxes = Array.prototype.slice.call(document.querySelectorAll("input"))
+        .filter((x) => isEditable(x) && x.offsetParent !== null && x.maxLength === 1);
+      const startIdx = Math.max(0, boxes.indexOf(target));
+      if (boxes.length - startIdx >= code.length) {
+        for (let i = 0; i < code.length; i++) {
+          const box = boxes[startIdx + i];
+          box.focus();
+          setNativeValue(box, code[i]);
+          box.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          box.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        }
+        return;
+      }
+    }
+
+    // Standard single OTP input field (e.g. Google G-123456, banks, GitHub 2FA)
+    target.focus();
+    if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") {
+      setNativeValue(target, code);
+      try { target.setSelectionRange(code.length, code.length); } catch (e) {}
+      try {
+        target.dispatchEvent(new InputEvent("input", {
+          bubbles: true,
+          composed: true,
+          data: code,
+          inputType: "insertFromPaste"
+        }));
+      } catch (e) {
+        target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      }
+      target.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    } else {
+      insertTextInto(target, code);
+    }
+  }
+
   chrome.runtime.onMessage.addListener((cmd) => {
     if (!cmd || !cmd.action) return;
     const active = deepActiveElement();
     const el = isEditable(active) ? active : (lastFocusedEl && lastFocusedEl.isConnected && isEditable(lastFocusedEl) ? lastFocusedEl : null);
+    if (cmd.action === "otp") {
+      fillOtpCode(String(cmd.code || ""), el);
+      return;
+    }
     if (!el) return;
     if (cmd.action === "text") {
       if (cmd.text) insertTextInto(el, cmd.text);

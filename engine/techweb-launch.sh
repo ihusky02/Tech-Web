@@ -132,12 +132,43 @@ EXT_DIR="${DATA_DIR}/ext-${SAFE_PROF}"
 if [ -d "${SCRIPT_DIR}/techweb-control-ext" ]; then
     rm -rf "$EXT_DIR"
     mkdir -p "$EXT_DIR"
-    cp -a "${SCRIPT_DIR}/techweb-control-ext/"* "$EXT_DIR/"
+    cp -r "${SCRIPT_DIR}/techweb-control-ext/"* "$EXT_DIR/"
     printf 'const TECHWEB_BRIDGE_URL = "http://127.0.0.1:%s";\n' "$BRIDGE_PORT" > "${EXT_DIR}/config.js"
 fi
 
-# Terminate any previous instance of THIS same profile cleanly so SingletonLock never blocks launch
+# If this profile is ALREADY alive, NEVER kill an active session (e.g. mid-login / 2FA screen)!
+# Reuse the running window: raise it, and only navigate if user explicitly opened a new URL in Browser mode.
 if [ -f "$PID_FILE" ]; then
+    ALIVE_COMP="$(sed -n '2p' "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$ALIVE_COMP" ] && kill -0 "$ALIVE_COMP" 2>/dev/null && [ -S "${HOST_XDG_RT}/${SOCK_NAME}" ]; then
+        REUSED="$(python3 - "$BRIDGE_PORT" "$URL" "$IS_WEBAPP_BOOL" << 'PY'
+import json, sys, urllib.request
+bport, url, is_wa = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "true"
+base = f"http://127.0.0.1:{bport}"
+try:
+    st = json.loads(urllib.request.urlopen(f"{base}/state", timeout=1.5).read().decode())
+    if not st.get("ok"):
+        print("DEAD")
+        sys.exit(0)
+    # Ask compositor to bring live window to front
+    req = urllib.request.Request(f"{base}/raise", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+    urllib.request.urlopen(req, timeout=1.5).read()
+    # In Browser mode (not WebApp), if user tapped a specific different URL from Hub, open it cleanly without killing tabs/session
+    cur = str(st.get("url") or "")
+    if not is_wa and url and url.rstrip("/") != cur.rstrip("/"):
+        req2 = urllib.request.Request(f"{base}/navigate", data=json.dumps({"url": url}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req2, timeout=1.5).read()
+    print("REUSED")
+except Exception:
+    print("DEAD")
+PY
+        )"
+        if [ "$REUSED" = "REUSED" ]; then
+            exit 0
+        fi
+    fi
+
+    # Stale or unresponsive previous session -> clean up before fresh launch
     while IFS= read -r old_pid; do
         if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
             kill "$old_pid" 2>/dev/null || true
@@ -176,7 +207,12 @@ if [ -f "${SCRIPT_DIR}/techweb-control-bridge.py" ]; then
     BRIDGE_PID=$!
 fi
 
-if [ -x /opt/qt5/bin/qmlscene ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]; then
+QML_VIEW_BIN="/opt/qt5/bin/qmlscene"
+if [ -x /usr/bin/harbour-tech-web-view ]; then
+    QML_VIEW_BIN="/usr/bin/harbour-tech-web-view"
+fi
+
+if [ -x "$QML_VIEW_BIN" ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]; then
     python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "$IS_WEBAPP_BOOL" "$TITLE" "$URL" << 'PY'
 import json, sys
 src, dst, sock, scale, rscale, bport, is_wa, title, url = sys.argv[1:10]
@@ -202,7 +238,7 @@ PY
         QT_WAYLAND_SHELL_INTEGRATION="wl-shell" \
         QT_WAYLAND_DISABLE_WINDOWDECORATION="1" \
         WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-../../display/wayland-0}" \
-        /opt/qt5/bin/qmlscene \
+        "$QML_VIEW_BIN" \
             -I /opt/qt5/lib64/qt5/qml \
             "$COMP_QML" \
             >>"$LOG_FILE" 2>&1 &

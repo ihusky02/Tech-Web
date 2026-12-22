@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Tech-Web Browser
+Icon=harbour-tech-web
+Exec=/usr/bin/harbour-tech-web-view
+NoDisplay=true
+X-Nemo-Application-Type=no-invoker
+
+[X-Sailjail]
+Sandboxing=Disabled

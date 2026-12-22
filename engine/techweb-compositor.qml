@@ -37,6 +37,9 @@ WaylandCompositor {
     property bool lastWebInputFocused: false
     property string activeFieldPlaceholder: ""
     property bool activeFieldIsPassword: false
+    property int lastRaiseSeq: 0
+    property string pendingOtpCode: ""
+    property string pendingOtpSender: ""
 
     function displayHost(u) {
         if (!u) return currentTitle || "Tech-Web"
@@ -74,6 +77,11 @@ WaylandCompositor {
                 compositor.canGoBack = !!st.canGoBack
                 compositor.canGoForward = !!st.canGoForward
                 if (st.tabs) compositor.openTabs = st.tabs
+                if (st.raiseSeq && st.raiseSeq > compositor.lastRaiseSeq) {
+                    compositor.lastRaiseSeq = st.raiseSeq
+                    hostWin.raise()
+                    hostWin.requestActivate()
+                }
             }
         })
     }
@@ -110,17 +118,40 @@ WaylandCompositor {
     }
 
     function pollWebFocus() {
-        if (addressSheetOpen || drawerOpen) return
-        bridgeRequest("GET", "/focus", null, function(res) {
-            if (!res || !res.ok) return
-            var nowFocused = !!res.focused
-            if (nowFocused && !compositor.lastWebInputFocused && !compositor.webInputOpen) {
-                compositor.activeFieldPlaceholder = res.placeholder || ""
-                compositor.activeFieldIsPassword = !!res.isPassword
-                compositor.webInputOpen = true
+        if (!addressSheetOpen && !drawerOpen) {
+            bridgeRequest("GET", "/focus", null, function(res) {
+                if (!res || !res.ok) return
+                var nowFocused = !!res.focused
+                if (nowFocused && !compositor.lastWebInputFocused && !compositor.webInputOpen) {
+                    compositor.activeFieldPlaceholder = res.placeholder || ""
+                    compositor.activeFieldIsPassword = !!res.isPassword
+                    compositor.webInputOpen = true
+                }
+                compositor.lastWebInputFocused = nowFocused
+            })
+        }
+        bridgeRequest("GET", "/otp", null, function(res) {
+            if (res && res.ok && res.hasOtp && res.code && /^[0-9]{4,8}$/.test(String(res.code))) {
+                compositor.pendingOtpCode = String(res.code)
+                compositor.pendingOtpSender = String(res.sender || "SMS")
+            } else {
+                compositor.pendingOtpCode = ""
+                compositor.pendingOtpSender = ""
             }
-            compositor.lastWebInputFocused = nowFocused
         })
+    }
+
+    function consumePendingOtp() {
+        if (!pendingOtpCode) return
+        pendingOtpCode = ""
+        pendingOtpSender = ""
+        bridgeRequest("POST", "/otp/consume", {}, null)
+    }
+
+    function dismissPendingOtp() {
+        pendingOtpCode = ""
+        pendingOtpSender = ""
+        bridgeRequest("POST", "/otp/dismiss", {}, null)
     }
 
     function syncToplevelSize() {
@@ -732,6 +763,67 @@ WaylandCompositor {
                         MouseArea {
                             anchors.fill: parent
                             onClicked: touchKeyboard.doSubmit()
+                        }
+                    }
+                }
+            }
+
+            // 5b. Hardened One-Tap SMS OTP Autofill Pill (from FishMessage, strict 4-8 ASCII digits)
+            Rectangle {
+                id: otpBanner
+                z: 75
+                visible: compositor.pendingOtpCode.length >= 4 && !compositor.addressSheetOpen && !compositor.drawerOpen
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: 10 * hostWin.s
+                anchors.rightMargin: 10 * hostWin.s
+                anchors.bottom: compositor.webInputOpen
+                                ? webInputDock.top
+                                : (bottomNavBar.visible ? bottomNavBar.top : parent.bottom)
+                anchors.bottomMargin: 8 * hostWin.s
+                height: 46 * hostWin.s
+                radius: 23 * hostWin.s
+                color: "#0e2238"
+                border.color: "#00e5ff"
+                border.width: Math.max(2, Math.round(hostWin.s * 0.7))
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 14 * hostWin.s
+                    anchors.rightMargin: 6 * hostWin.s
+                    spacing: 8 * hostWin.s
+
+                    Text {
+                        width: parent.width - 42 * hostWin.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "🔐 Wklej kod " + compositor.pendingOtpCode
+                              + (compositor.pendingOtpSender.length > 0 ? (" (" + compositor.pendingOtpSender + ")") : "")
+                        color: "#00e5ff"
+                        font.pixelSize: 14 * hostWin.s
+                        font.bold: true
+                        elide: Text.ElideRight
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: compositor.consumePendingOtp()
+                        }
+                    }
+
+                    Rectangle {
+                        width: 32 * hostWin.s
+                        height: 32 * hostWin.s
+                        radius: 16 * hostWin.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: "#1b3352"
+                        Text {
+                            anchors.centerIn: parent
+                            text: "✕"
+                            color: "#cfe4ff"
+                            font.pixelSize: 13 * hostWin.s
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: compositor.dismissPendingOtp()
                         }
                     }
                 }

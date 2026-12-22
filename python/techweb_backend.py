@@ -42,10 +42,12 @@ try:
 except ImportError:
     pyotherside = None
 
-GITHUB_REPO = "ihusky02/Tech-Web"
-GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_REPO_STABLE = "ihusky02/Tech-Web"
+GITHUB_REPO_ALPHA = "ihusky02/Tech-Web-alpha"
+GITHUB_REPO = GITHUB_REPO_STABLE
 ALLOWED_DL_PREFIXES = (
-    f"https://github.com/{GITHUB_REPO}/",
+    f"https://github.com/{GITHUB_REPO_STABLE}/",
+    f"https://github.com/{GITHUB_REPO_ALPHA}/",
     "https://objects.githubusercontent.com/",
     "https://release-assets.githubusercontent.com/",
 )
@@ -65,6 +67,7 @@ GPU_PROFILE_FILE = USER_DATA_DIR / "gpu_profile.json"
 SETTINGS_FILE = USER_DATA_DIR / "settings.json"
 SYNC_CONFIG_FILE = USER_DATA_DIR / "sync_config.json"
 UPDATE_META_FILE = USER_DATA_DIR / "update_check.json"
+UPDATE_CHANNEL_FILE = USER_DATA_DIR / "update_channel"
 CRASH_STATE_FILE = USER_DATA_DIR / "gpu_crash_count"
 APPS_DESKTOP_DIR = Path.home() / ".local" / "share" / "applications"
 
@@ -229,12 +232,41 @@ def get_current_version() -> str:
     return "0.1.0"
 
 
-def _parse_ver(v: str) -> Tuple[int, int, int]:
+def _parse_ver(v: str) -> Tuple[int, int, int, int, int]:
     s = (v or "").strip().lstrip("vV")
-    nums = [int(x) for x in re.findall(r"\d+", s)[:3]]
+    main_part, _, pre_part = s.partition("-")
+    nums = [int(x) for x in re.findall(r"\d+", main_part)[:3]]
     while len(nums) < 3:
         nums.append(0)
-    return (nums[0], nums[1], nums[2])
+    if pre_part:
+        pre_nums = [int(x) for x in re.findall(r"\d+", pre_part)]
+        return (nums[0], nums[1], nums[2], 0, pre_nums[0] if pre_nums else 0)
+    return (nums[0], nums[1], nums[2], 1, 0)
+
+
+def get_update_channel() -> Dict[str, str]:
+    ch = "stable"
+    try:
+        if UPDATE_CHANNEL_FILE.is_file():
+            raw = UPDATE_CHANNEL_FILE.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if raw == "alpha":
+                ch = "alpha"
+    except OSError:
+        pass
+    repo = GITHUB_REPO_ALPHA if ch == "alpha" else GITHUB_REPO_STABLE
+    return {"channel": ch, "repo": repo}
+
+
+def set_update_channel(channel: str) -> Dict[str, str]:
+    ch = "alpha" if str(channel or "").strip().lower() == "alpha" else "stable"
+    USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    UPDATE_CHANNEL_FILE.write_text(ch + "\n", encoding="utf-8")
+    try:
+        if UPDATE_META_FILE.is_file():
+            UPDATE_META_FILE.unlink()
+    except OSError:
+        pass
+    return get_update_channel()
 
 
 def _find_engine_script(filename: str) -> Optional[Path]:
@@ -1341,19 +1373,32 @@ def check_update(force: bool = True) -> None:
 
     def _worker() -> None:
         cur = get_current_version()
+        ch_info = get_update_channel()
+        repo = ch_info["repo"]
+        channel = ch_info["channel"]
+        api_url = (
+            f"https://api.github.com/repos/{repo}/releases?per_page=5"
+            if channel == "alpha"
+            else f"https://api.github.com/repos/{repo}/releases/latest"
+        )
         try:
             req = urllib.request.Request(
-                GITHUB_API_LATEST,
+                api_url,
                 headers={
                     "Accept": "application/vnd.github+json",
                     "User-Agent": f"Tech-Web/{cur}",
                 },
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+                raw_data = json.loads(resp.read(131072).decode("utf-8", errors="replace"))
+            if isinstance(raw_data, list):
+                valid = [r for r in raw_data if isinstance(r, dict) and not r.get("draft")]
+                data = valid[0] if valid else {}
+            else:
+                data = raw_data if isinstance(raw_data, dict) else {}
             tag = str(data.get("tag_name") or "").strip()
             notes = str(data.get("body") or "").strip()[:1200]
-            html_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases")
+            html_url = str(data.get("html_url") or f"https://github.com/{repo}/releases")
             dl_url = ""
             sha_url = ""
             for asset in data.get("assets") or []:
@@ -1376,6 +1421,8 @@ def check_update(force: bool = True) -> None:
                 "downloadUrl": dl_url,
                 "sha256Url": sha_url,
                 "htmlUrl": html_url,
+                "channel": channel,
+                "repo": repo,
                 "error": "",
             })
         except urllib.error.HTTPError as exc:
@@ -1388,7 +1435,9 @@ def check_update(force: bool = True) -> None:
                 "notes": "",
                 "downloadUrl": "",
                 "sha256Url": "",
-                "htmlUrl": f"https://github.com/{GITHUB_REPO}/releases",
+                "htmlUrl": f"https://github.com/{repo}/releases",
+                "channel": channel,
+                "repo": repo,
                 "error": f"GitHub HTTP {exc.code}",
             })
         except Exception as exc:
@@ -1401,7 +1450,9 @@ def check_update(force: bool = True) -> None:
                 "notes": "",
                 "downloadUrl": "",
                 "sha256Url": "",
-                "htmlUrl": f"https://github.com/{GITHUB_REPO}/releases",
+                "htmlUrl": f"https://github.com/{repo}/releases",
+                "channel": channel,
+                "repo": repo,
                 "error": str(exc),
             })
 

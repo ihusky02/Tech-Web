@@ -80,6 +80,7 @@ async function executeCommand(cmd) {
       case "text":
       case "key":
       case "blur":
+      case "otp":
         if (tab) {
           await chrome.tabs.sendMessage(tab.id, cmd).catch(() => {});
         }
