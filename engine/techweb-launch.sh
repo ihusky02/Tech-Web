@@ -268,7 +268,9 @@ run_chromium_once() {
     set -- \
         "--ozone-platform=wayland" \
         "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService" \
-        "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,OnDeviceModel" \
+        "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,OnDeviceModel,SitePerProcess,IsolateOrigins" \
+        "--disable-site-isolation-trials" \
+        "--process-per-site" \
         "--disable-background-networking" \
         "--disable-component-update" \
         "--disable-domain-reliability" \

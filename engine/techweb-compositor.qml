@@ -1607,6 +1607,7 @@ WaylandCompositor {
 
             // Prevent wl_subsurface children from double-scaling inside surfaceContainer (scale: uiScale)
             function fixSubsurfaces() {
+                if (!compositor || !surfaceContainer) return
                 var inv = 1.0 / Math.max(1, compositor.renderScale)
                 for (var i = 0; i < children.length; i++) {
                     var c = children[i]
