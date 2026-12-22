@@ -56,6 +56,10 @@ Open **Tech-Web** from the Sailfish OS App Grid and tap **Install Chromium engin
 2. Click **Load unpacked** and select [`chrome-extension/`](chrome-extension/).
 3. Configure your Google OAuth Client ID (with the `drive.appdata` scope) in both `chrome-extension/manifest.json` and **Tech-Web → Google Drive Sync**, unlock both with the same master password, and sync.
 
+## Built with AI & Vibe Coding
+
+**Tech-Web** is actively developed through human-guided **vibe coding** powered by artificial intelligence — specifically **Antigravity**, the agentic AI assistant by Google DeepMind. Architecture, iterative feature design, debugging, and live hardware testing on Sailfish OS are carried out collaboratively between the project author and AI, with every release tested directly on real hardware before shipping.
+
 ## License
 
 Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE).
