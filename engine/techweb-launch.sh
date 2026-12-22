@@ -59,11 +59,56 @@ if [ ! -x "${ROOTFS}/usr/bin/chromium" ]; then
     exit 2
 fi
 
-if [ -n "$WEBAPP_ID" ]; then
-    PROFILE_NAME="webapp-${WEBAPP_ID}"
-fi
+# Share the default authenticated profile across Browser and WebApps (YouTube Music, YouTube,
+# Google Drive, etc.) so signing in to Google once works everywhere and avoids spawning extra
+# 750 MB Chromium instances.
 USER_DATA_HOST="${PROFILES_DIR}/${PROFILE_NAME}"
 mkdir -p "$USER_DATA_HOST"
+
+# Detect Sailfish OS system language (env vars -> ~/.config/locale.conf -> /etc/locale.conf)
+eval "$(python3 - << 'PY'
+import os, re, shlex
+
+def detect_raw_locale():
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = (os.environ.get(var) or "").strip()
+        if val and val.lower() not in ("c", "posix", "c.utf-8", "c.utf8"):
+            return val.split(":")[0].strip()
+    for p in (os.path.expanduser("~/.config/locale.conf"), "/etc/locale.conf"):
+        if os.path.isfile(p):
+            try:
+                for line in open(p, "r", encoding="utf-8", errors="ignore"):
+                    line = line.strip()
+                    for key in ("LC_ALL=", "LC_MESSAGES=", "LANG="):
+                        if line.startswith(key):
+                            val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                            if val and val.lower() not in ("c", "posix", "c.utf-8", "c.utf8"):
+                                return val
+            except OSError:
+                pass
+    return "en_US.UTF-8"
+
+raw = detect_raw_locale()
+base = re.split(r"[.@]", raw)[0]
+parts = re.split(r"[_-]", base)
+lang = (parts[0].lower() if parts and parts[0].isalpha() else "en")
+region = (parts[1].upper() if len(parts) > 1 and len(parts[1]) == 2 and parts[1].isalpha() else "")
+bcp47 = f"{lang}-{region}" if region else lang
+posix_loc = f"{lang}_{region}.UTF-8" if region else f"{lang}.UTF-8"
+
+langs = []
+for item in (bcp47, lang, "en-US", "en"):
+    if item and item not in langs:
+        langs.append(item)
+accept_langs = ",".join(langs)
+lang_env = ":".join([f"{lang}_{region}" if region else lang, lang, "en_US", "en"])
+
+print(f"RESOLVED_BCP47={shlex.quote(bcp47)}")
+print(f"RESOLVED_ACCEPT_LANGS={shlex.quote(accept_langs)}")
+print(f"RESOLVED_POSIX_LOCALE={shlex.quote(posix_loc)}")
+print(f"RESOLVED_LANGUAGE_ENV={shlex.quote(lang_env)}")
+PY
+)"
 
 # Read computed hardware/GPU defaults from gpu_profile.json if available
 eval "$(python3 - "$PROFILE_JSON" "$GPU_MODE" "$SCALE_FACTOR" "$WINDOW_W" "$WINDOW_H" << 'PY'
@@ -201,10 +246,10 @@ try:
     # Ask compositor to bring live window to front
     req = urllib.request.Request(f"{base}/raise", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
     urllib.request.urlopen(req, timeout=1.5).read()
-    # In Browser mode (not WebApp), if user tapped a specific different URL from Hub, open it cleanly without killing tabs/session
+    # Reuse the running shared session: bring to front and focus/open the requested WebApp or URL tab
     cur = str(st.get("url") or "")
-    if not is_wa and url and url.rstrip("/") != cur.rstrip("/"):
-        req2 = urllib.request.Request(f"{base}/navigate", data=json.dumps({"url": url}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    if url and (is_wa or url.rstrip("/") != cur.rstrip("/")):
+        req2 = urllib.request.Request(f"{base}/open-app", data=json.dumps({"url": url}).encode(), headers={"Content-Type": "application/json"}, method="POST")
         urllib.request.urlopen(req2, timeout=1.5).read()
     print("REUSED")
 except Exception:
@@ -261,7 +306,7 @@ if [ -x /usr/bin/harbour-tech-web-view ]; then
 fi
 
 if [ -x "$QML_VIEW_BIN" ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]; then
-    python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "$IS_WEBAPP_BOOL" "$TITLE" "$URL" << 'PY'
+    python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "false" "$TITLE" "$URL" << 'PY'
 import json, sys
 src, dst, sock, scale, rscale, bport, is_wa, title, url = sys.argv[1:10]
 txt = open(src, "r", encoding="utf-8").read()
@@ -314,6 +359,8 @@ run_chromium_once() {
 
     set -- \
         "--ozone-platform=wayland" \
+        "--lang=${RESOLVED_BCP47}" \
+        "--accept-lang=${RESOLVED_ACCEPT_LANGS}" \
         "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService" \
         "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,OnDeviceModel,SitePerProcess,IsolateOrigins" \
         "--process-per-site" \
@@ -386,10 +433,39 @@ run_chromium_once() {
         target_sock="wayland-0"
     fi
 
+    # Sync Chromium profile Accept-Language preference to Sailfish OS system locale before startup
+    python3 - "$USER_DATA_HOST" "$RESOLVED_ACCEPT_LANGS" << 'PY'
+import json, os, sys
+prof_dir, accept_langs = sys.argv[1:3]
+def_dir = os.path.join(prof_dir, "Default")
+pref_path = os.path.join(def_dir, "Preferences")
+try:
+    os.makedirs(def_dir, exist_ok=True)
+    data = {}
+    if os.path.isfile(pref_path):
+        with open(pref_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    if not isinstance(data, dict):
+        data = {}
+    intl = data.get("intl")
+    if not isinstance(intl, dict):
+        intl = {}
+        data["intl"] = intl
+    if intl.get("accept_languages") != accept_langs or intl.get("selected_languages") != accept_langs:
+        intl["accept_languages"] = accept_langs
+        intl["selected_languages"] = accept_langs
+        tmp = pref_path + ".twtmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, pref_path)
+except Exception:
+    pass
+PY
+
     unshare ${UNSHARE_RUN_ARGS} /bin/sh -c '
         set -e
         PATH=/usr/sbin:/sbin:/usr/bin:/bin
-        ROOTFS="$1"; HOST_RT="$2"; PROF="$3"; SOCK="$4"; EXT="$5"; PIVOT="$6"; WV="$7"; shift 7
+        ROOTFS="$1"; HOST_RT="$2"; PROF="$3"; SOCK="$4"; EXT="$5"; PIVOT="$6"; WV="$7"; LOC_POSIX="$8"; LOC_ENV="$9"; shift 9
         mount --make-rprivate / 2>/dev/null || true
         mkdir -p "$ROOTFS/oldroot" "$ROOTFS/techweb-profile" "$ROOTFS/techweb-ext" "$ROOTFS/run/techweb-rt" "$ROOTFS/run/pulse"
         if [ "$PIVOT" = "1" ]; then
@@ -432,7 +508,9 @@ run_chromium_once() {
                 WAYLAND_DISPLAY="$SOCK" \
                 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/techweb-rt/dbus/user_bus_socket" \
                 PULSE_SERVER="unix:/run/techweb-rt/pulse/native" \
-                LANG=C.UTF-8 \
+                LANG="$LOC_POSIX" \
+                LC_MESSAGES="$LOC_POSIX" \
+                LANGUAGE="$LOC_ENV" \
                 "$CHROMIUM_BIN" "$@"
         else
             exec chroot "$ROOTFS" /usr/bin/env -i \
@@ -442,10 +520,12 @@ run_chromium_once() {
                 WAYLAND_DISPLAY="$SOCK" \
                 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/techweb-rt/dbus/user_bus_socket" \
                 PULSE_SERVER="unix:/run/techweb-rt/pulse/native" \
-                LANG=C.UTF-8 \
+                LANG="$LOC_POSIX" \
+                LC_MESSAGES="$LOC_POSIX" \
+                LANGUAGE="$LOC_ENV" \
                 "$CHROMIUM_BIN" "$@"
         fi
-    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$EXT_DIR" "$USE_PIVOT" "$WIDEVINE_MOUNT_HOST" "$@" >>"$LOG_FILE" 2>&1 &
+    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$EXT_DIR" "$USE_PIVOT" "$WIDEVINE_MOUNT_HOST" "$RESOLVED_POSIX_LOCALE" "$RESOLVED_LANGUAGE_ENV" "$@" >>"$LOG_FILE" 2>&1 &
     CHROME_PID=$!
     printf "%s\n" "$CHROME_PID" >> "$PID_FILE"
     wait "$CHROME_PID"

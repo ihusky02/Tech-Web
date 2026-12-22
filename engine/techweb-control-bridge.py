@@ -306,6 +306,9 @@ def make_handler(ctrl: ControlState):
             elif path == "/navigate":
                 ctrl.push_command({"action": "navigate", "url": _normalize_url(str(body.get("url") or ""))})
                 self._send_json({"ok": True})
+            elif path == "/open-app":
+                ctrl.push_command({"action": "openapp", "url": _normalize_url(str(body.get("url") or ""))})
+                self._send_json({"ok": True})
             elif path == "/back":
                 ctrl.push_command({"action": "back"})
                 self._send_json({"ok": True})

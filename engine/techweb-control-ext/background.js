@@ -71,6 +71,30 @@ async function executeCommand(cmd) {
       case "newtab":
         await chrome.tabs.create({ url: cmd.url || "https://duckduckgo.com", active: true });
         break;
+      case "openapp": {
+        const targetUrl = String(cmd.url || "https://duckduckgo.com");
+        let targetHost = "";
+        try {
+          targetHost = new URL(targetUrl).hostname.replace(/^www\./, "").toLowerCase();
+        } catch (e) {}
+        const all = await chrome.tabs.query({ currentWindow: true });
+        let match = null;
+        if (targetHost) {
+          match = all.find((t) => {
+            try {
+              return new URL(String(t.url || "")).hostname.replace(/^www\./, "").toLowerCase() === targetHost;
+            } catch (e) {
+              return false;
+            }
+          }) || null;
+        }
+        if (match) {
+          await chrome.tabs.update(match.id, { active: true });
+        } else {
+          await chrome.tabs.create({ url: targetUrl, active: true });
+        }
+        break;
+      }
       case "switchtab":
         if (cmd.id) await chrome.tabs.update(Number(cmd.id), { active: true });
         break;
