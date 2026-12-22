@@ -40,6 +40,21 @@ ApplicationWindow {
     property bool syncConnected: false
     property string lastSyncText: ""
 
+    // Widevine DRM (L3, Sandboxed, Opt-In) state
+    property bool drmInstalling: false
+    property int drmProgressPercent: 0
+    property string drmProgressText: ""
+    property var drmStatus: ({
+        installed: false,
+        enabled: false,
+        version: "",
+        chromeVersion: "",
+        cdmSha256: "",
+        sizeMb: 0,
+        securityLevel: "",
+        arch: "linux_arm64"
+    })
+
     // GitHub Auto-Updater state
     property bool updateAvailable: false
     property string latestVersion: ""
@@ -55,6 +70,7 @@ ApplicationWindow {
 
     signal dataRefreshed()
     signal toastMessage(string text)
+    signal drmProbeDone(var result)
 
     function tr(key) {
         return I18n.tr(uiLang, key)
@@ -131,6 +147,31 @@ ApplicationWindow {
                 appWindow.dataRefreshed()
             })
 
+            setHandler("drmInstallProgress", function(p) {
+                if (!p) return
+                appWindow.drmInstalling = true
+                if (p.percent !== undefined) appWindow.drmProgressPercent = Number(p.percent) || 0
+                if (p.message) appWindow.drmProgressText = String(p.message)
+            })
+
+            setHandler("drmInstallFinished", function(res) {
+                appWindow.drmInstalling = false
+                appWindow.drmProgressPercent = 0
+                if (res && res.status) appWindow.drmStatus = res.status
+                if (res && res.ok) {
+                    appWindow.drmProgressText = ""
+                    appWindow.toastMessage(appWindow.trFmt("drm_active", { ver: (res.status && res.status.version) ? res.status.version : "Widevine" }))
+                } else {
+                    appWindow.drmProgressText = (res && res.error) ? String(res.error) : "DRM install failed"
+                    appWindow.toastMessage(appWindow.drmProgressText)
+                }
+                appWindow.dataRefreshed()
+            })
+
+            setHandler("drmProbeFinished", function(res) {
+                appWindow.drmProbeDone(res)
+            })
+
             setHandler("updateCheckFinished", function(res) {
                 appWindow.updateChecking = false
                 if (!res) return
@@ -189,6 +230,7 @@ ApplicationWindow {
 
         onError: {
             appWindow.engineInstalling = false
+            appWindow.drmInstalling = false
             appWindow.updateChecking = false
             appWindow.updateInstalling = false
             appWindow.toastMessage(traceback)
@@ -220,6 +262,26 @@ ApplicationWindow {
             if (ss) {
                 appWindow.syncConnected = !!ss.connected
                 appWindow.lastSyncText = ss.lastSyncText || ""
+            }
+        })
+        callBackend("get_drm_status", [], function(ds) {
+            if (ds && ds.ok) {
+                appWindow.drmStatus = ds
+                appWindow.drmInstalling = !!ds.installing
+            }
+        })
+    }
+
+    function startDrmInstall() {
+        if (drmInstalling) return
+        drmInstalling = true
+        drmProgressPercent = 2
+        drmProgressText = tr("drm_installing")
+        callBackend("install_widevine_drm", [], function(res) {
+            if (res && !res.ok) {
+                drmInstalling = false
+                drmProgressText = res.error || "DRM install failed"
+                toastMessage(drmProgressText)
             }
         })
     }

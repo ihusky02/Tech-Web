@@ -22,6 +22,8 @@ ENGINE_DIR="${DATA_DIR}/engine"
 ROOTFS="${ENGINE_DIR}/rootfs"
 PROFILES_DIR="${DATA_DIR}/profiles"
 PROFILE_JSON="${DATA_DIR}/gpu_profile.json"
+SETTINGS_JSON="${DATA_DIR}/settings.json"
+WIDEVINE_HOST="${ENGINE_DIR}/widevine"
 CRASH_STATE="${DATA_DIR}/gpu_crash_count"
 LOG_FILE="${DATA_DIR}/engine_last.log"
 
@@ -101,6 +103,51 @@ PY
 # Sync Sailfish OS DNS into rootfs before launch
 rm -f "${ROOTFS}/etc/resolv.conf" 2>/dev/null || true
 cp -L /etc/resolv.conf "${ROOTFS}/etc/resolv.conf" 2>/dev/null || true
+
+# Resolve opt-in Widevine DRM (L3, sandboxed, read-only bind mount)
+WIDEVINE_MOUNT_HOST=""
+eval "$(python3 - "$SETTINGS_JSON" "$WIDEVINE_HOST" "$USER_DATA_HOST" << 'PY'
+import json, os, re, shlex, sys
+sfile, wv_dir, prof_dir = sys.argv[1:4]
+enabled = False
+if os.path.isfile(sfile):
+    try:
+        with open(sfile, "r", encoding="utf-8") as f:
+            enabled = bool(json.load(f).get("drmEnabled", False))
+    except Exception:
+        enabled = False
+
+mf = os.path.join(wv_dir, "manifest.json")
+so = os.path.join(wv_dir, "_platform_specific", "linux_arm64", "libwidevinecdm.so")
+ver = ""
+if enabled and os.path.isfile(mf) and os.path.isfile(so):
+    try:
+        with open(mf, "r", encoding="utf-8") as f:
+            v = str(json.load(f).get("version") or "").strip()
+        if re.match(r"^[0-9]+(\.[0-9]+){1,4}$", v):
+            ver = v
+    except Exception:
+        ver = ""
+
+hint_dir = os.path.join(prof_dir, "WidevineCdm")
+hint_file = os.path.join(hint_dir, "latest-component-updated-widevine-cdm")
+if enabled and ver:
+    try:
+        os.makedirs(hint_dir, exist_ok=True)
+        with open(hint_file, "w", encoding="utf-8") as f:
+            json.dump({"LastBundledVersion": ver, "Path": "/usr/lib/chromium/WidevineCdm"}, f, separators=(",", ":"))
+    except OSError:
+        pass
+    print(f"WIDEVINE_MOUNT_HOST={shlex.quote(wv_dir)}")
+else:
+    try:
+        if os.path.exists(hint_file):
+            os.unlink(hint_file)
+    except OSError:
+        pass
+    print("WIDEVINE_MOUNT_HOST=''")
+PY
+)"
 
 # Per-profile isolated Wayland socket & lifecycle management so WebApps (e.g. YouTube Music)
 # can run in parallel with Browser, while re-launching the SAME profile cleanly foregrounds it.
@@ -342,7 +389,7 @@ run_chromium_once() {
     unshare ${UNSHARE_RUN_ARGS} /bin/sh -c '
         set -e
         PATH=/usr/sbin:/sbin:/usr/bin:/bin
-        ROOTFS="$1"; HOST_RT="$2"; PROF="$3"; SOCK="$4"; EXT="$5"; PIVOT="$6"; shift 6
+        ROOTFS="$1"; HOST_RT="$2"; PROF="$3"; SOCK="$4"; EXT="$5"; PIVOT="$6"; WV="$7"; shift 7
         mount --make-rprivate / 2>/dev/null || true
         mkdir -p "$ROOTFS/oldroot" "$ROOTFS/techweb-profile" "$ROOTFS/techweb-ext" "$ROOTFS/run/techweb-rt" "$ROOTFS/run/pulse"
         if [ "$PIVOT" = "1" ]; then
@@ -357,6 +404,11 @@ run_chromium_once() {
         mount --bind "$PROF" "$ROOTFS/techweb-profile"
         if [ -d "$EXT" ]; then
             mount --bind "$EXT" "$ROOTFS/techweb-ext"
+        fi
+        if [ -n "$WV" ] && [ -d "$WV" ]; then
+            mkdir -p "$ROOTFS/usr/lib/chromium/WidevineCdm"
+            mount --bind "$WV" "$ROOTFS/usr/lib/chromium/WidevineCdm"
+            mount -o remount,bind,ro "$ROOTFS/usr/lib/chromium/WidevineCdm" 2>/dev/null || true
         fi
         mount --bind "$HOST_RT" "$ROOTFS/run/techweb-rt"
         if [ -d /run/display ]; then
@@ -393,7 +445,7 @@ run_chromium_once() {
                 LANG=C.UTF-8 \
                 "$CHROMIUM_BIN" "$@"
         fi
-    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$EXT_DIR" "$USE_PIVOT" "$@" >>"$LOG_FILE" 2>&1 &
+    ' _ "$ROOTFS" "$HOST_XDG_RT" "$USER_DATA_HOST" "$target_sock" "$EXT_DIR" "$USE_PIVOT" "$WIDEVINE_MOUNT_HOST" "$@" >>"$LOG_FILE" 2>&1 &
     CHROME_PID=$!
     printf "%s\n" "$CHROME_PID" >> "$PID_FILE"
     wait "$CHROME_PID"

@@ -21,8 +21,10 @@ import ctypes
 import ctypes.util
 import datetime
 import hashlib
+import http.server
 import io
 import json
+import lzma
 import os
 import re
 import secrets
@@ -56,7 +58,14 @@ APP_NAME = "harbour-tech-web"
 USER_DATA_DIR = Path.home() / ".local" / "share" / APP_NAME
 ENGINE_DIR = USER_DATA_DIR / "engine"
 ROOTFS_DIR = ENGINE_DIR / "rootfs"
+WIDEVINE_DIR = ENGINE_DIR / "widevine"
+WIDEVINE_META_FILE = ENGINE_DIR / "widevine_meta.json"
 PROFILES_DIR = USER_DATA_DIR / "profiles"
+
+GOOGLE_CHROME_DEB_BASE = "https://dl.google.com/linux/chrome/deb"
+ALLOWED_WIDEVINE_PREFIXES = (
+    "https://dl.google.com/linux/chrome/deb/",
+)
 RUNTIME_DIR = USER_DATA_DIR / "runtime"
 SYS_APP_DIR = Path(f"/usr/share/{APP_NAME}")
 
@@ -79,6 +88,8 @@ _VAULT_LOCK = threading.Lock()
 _UNLOCKED_PASSWORD: Optional[str] = None
 _UNLOCKED_PASSWORDS: List[Dict[str, Any]] = []
 _ENGINE_INSTALLING = False
+_WIDEVINE_LOCK = threading.Lock()
+_WIDEVINE_INSTALLING = False
 
 DEFAULT_WEBAPPS: List[Dict[str, Any]] = [
     {
@@ -1550,3 +1561,642 @@ def install_update(download_url: str, sha256_url: str = "", target_version: str 
             _emit("updateInstallFinished", {"ok": False, "installedVersion": get_current_version(), "error": str(exc)})
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+# ============================================================================
+# 7. Verified Widevine DRM (L3, Sandboxed, Opt-In)
+# ============================================================================
+
+def _widevine_so_path() -> Path:
+    return WIDEVINE_DIR / "_platform_specific" / "linux_arm64" / "libwidevinecdm.so"
+
+
+def _widevine_manifest_path() -> Path:
+    return WIDEVINE_DIR / "manifest.json"
+
+
+def _is_elf_aarch64(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(20)
+        if len(hdr) < 20:
+            return False
+        # ELF magic, 64-bit (2), little-endian (1), EM_AARCH64 (0x00B7)
+        return hdr[:4] == b"\x7fELF" and hdr[4] == 2 and hdr[5] == 1 and hdr[18:20] == b"\xb7\x00"
+    except OSError:
+        return False
+
+
+def _read_widevine_version() -> str:
+    mf = _widevine_manifest_path()
+    try:
+        if mf.is_file():
+            data = json.loads(mf.read_text(encoding="utf-8"))
+            ver = str(data.get("version") or "").strip()
+            if re.match(r"^[0-9]+(\.[0-9]+){1,4}$", ver):
+                return ver
+    except Exception:
+        pass
+    return ""
+
+
+def _dir_size_mb(path: Path) -> float:
+    total = 0
+    if not path.exists():
+        return 0.0
+    for root, _dirs, files in os.walk(str(path)):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return round(total / (1024.0 * 1024.0), 1)
+
+
+def _sync_profile_widevine_hints(enabled: bool) -> None:
+    """Write or remove Chromium's Widevine hint file across all profiles."""
+    ver = _read_widevine_version()
+    ready = enabled and bool(ver) and _widevine_so_path().is_file()
+    if not PROFILES_DIR.is_dir():
+        return
+    hint_payload = json.dumps(
+        {
+            "LastBundledVersion": ver,
+            "Path": "/usr/lib/chromium/WidevineCdm",
+        },
+        separators=(",", ":"),
+    )
+    for prof in PROFILES_DIR.iterdir():
+        if not prof.is_dir():
+            continue
+        wv_dir = prof / "WidevineCdm"
+        hint_file = wv_dir / "latest-component-updated-widevine-cdm"
+        if ready:
+            try:
+                wv_dir.mkdir(parents=True, exist_ok=True)
+                hint_file.write_text(hint_payload, encoding="utf-8")
+                os.chmod(str(hint_file), 0o644)
+            except OSError:
+                pass
+        else:
+            try:
+                if hint_file.exists():
+                    hint_file.unlink()
+            except OSError:
+                pass
+
+
+def get_drm_status() -> Dict[str, Any]:
+    _ensure_dirs()
+    settings = _read_json(SETTINGS_FILE, {})
+    meta = _read_json(WIDEVINE_META_FILE, {})
+    so_ok = _widevine_so_path().is_file() and _is_elf_aarch64(_widevine_so_path())
+    ver = _read_widevine_version()
+    installed = bool(so_ok and ver)
+    enabled = bool(settings.get("drmEnabled", False)) and installed
+    return {
+        "ok": True,
+        "installed": installed,
+        "installing": _WIDEVINE_INSTALLING,
+        "enabled": enabled,
+        "version": ver,
+        "chromeVersion": str(meta.get("chromeVersion") or ""),
+        "cdmSha256": str(meta.get("cdmSha256") or ""),
+        "sizeMb": _dir_size_mb(WIDEVINE_DIR) if installed else 0.0,
+        "securityLevel": "Widevine L3 (Sandboxed CDM)" if installed else "",
+        "arch": "linux_arm64",
+        "source": "dl.google.com (Chrome Stable ARM64)",
+        "installedAt": str(meta.get("installedAt") or ""),
+    }
+
+
+def set_drm_enabled(enabled: bool) -> Dict[str, Any]:
+    _ensure_dirs()
+    st = get_drm_status()
+    want = bool(enabled) and bool(st["installed"])
+    settings = _read_json(SETTINGS_FILE, {})
+    settings["drmEnabled"] = want
+    _write_json(SETTINGS_FILE, settings, mode=0o644)
+    _sync_profile_widevine_hints(want)
+    return get_drm_status()
+
+
+def uninstall_widevine_drm() -> Dict[str, Any]:
+    global _WIDEVINE_INSTALLING
+    with _WIDEVINE_LOCK:
+        if _WIDEVINE_INSTALLING:
+            return {"ok": False, "error": "Widevine installation in progress"}
+    _ensure_dirs()
+    if WIDEVINE_DIR.exists():
+        shutil.rmtree(str(WIDEVINE_DIR), ignore_errors=True)
+    try:
+        if WIDEVINE_META_FILE.exists():
+            WIDEVINE_META_FILE.unlink()
+    except OSError:
+        pass
+    settings = _read_json(SETTINGS_FILE, {})
+    settings["drmEnabled"] = False
+    _write_json(SETTINGS_FILE, settings, mode=0o644)
+    _sync_profile_widevine_hints(False)
+    return get_drm_status()
+
+
+def _http_get_bytes_verified(url: str, max_bytes: int = 2 * 1024 * 1024, timeout: int = 30) -> bytes:
+    if not url.startswith(ALLOWED_WIDEVINE_PREFIXES):
+        raise ValueError(f"Blocked non-Google DRM URL: {url}")
+    req = urllib.request.Request(url, headers={"User-Agent": "Tech-Web-DRM-Updater/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        if not final_url.startswith(ALLOWED_WIDEVINE_PREFIXES):
+            raise ValueError(f"Blocked redirect outside dl.google.com: {final_url}")
+        buf = bytearray()
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError("Metadata response exceeds safety limit")
+        return bytes(buf)
+
+
+def _fetch_google_chrome_arm64_manifest() -> Dict[str, Any]:
+    """Fetch and cross-verify Google Chrome arm64 package metadata via InRelease -> Packages."""
+    inrelease = _http_get_bytes_verified(
+        f"{GOOGLE_CHROME_DEB_BASE}/dists/stable/InRelease",
+        max_bytes=256 * 1024,
+    ).decode("utf-8", errors="replace")
+
+    expected_pkg_sha = ""
+    in_sha256 = False
+    for raw_line in inrelease.splitlines():
+        line = raw_line.strip()
+        if line == "SHA256:":
+            in_sha256 = True
+            continue
+        if in_sha256:
+            if not raw_line.startswith((" ", "\t")):
+                in_sha256 = False
+                continue
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == "main/binary-arm64/Packages":
+                if re.match(r"^[0-9a-fA-F]{64}$", parts[0]):
+                    expected_pkg_sha = parts[0].lower()
+                    break
+
+    if not expected_pkg_sha:
+        raise ValueError("Could not locate main/binary-arm64/Packages SHA-256 in Google InRelease")
+
+    pkg_bytes = _http_get_bytes_verified(
+        f"{GOOGLE_CHROME_DEB_BASE}/dists/stable/main/binary-arm64/Packages",
+        max_bytes=2 * 1024 * 1024,
+    )
+    actual_pkg_sha = hashlib.sha256(pkg_bytes).hexdigest().lower()
+    if actual_pkg_sha != expected_pkg_sha:
+        raise ValueError("Google Packages index SHA-256 mismatch against InRelease!")
+
+    text = pkg_bytes.decode("utf-8", errors="replace")
+    stanzas = re.split(r"\r?\n\r?\n", text)
+    found: Dict[str, str] = {}
+    for st in stanzas:
+        fields: Dict[str, str] = {}
+        for line in st.splitlines():
+            if ":" in line and not line.startswith((" ", "\t")):
+                k, v = line.split(":", 1)
+                fields[k.strip()] = v.strip()
+        if fields.get("Package") == "google-chrome-stable" and fields.get("Architecture") == "arm64":
+            found = fields
+            break
+
+    if not found:
+        raise ValueError("google-chrome-stable (arm64) not found in Google APT repository")
+
+    filename = found.get("Filename", "")
+    sha256_hex = found.get("SHA256", "").lower()
+    version = found.get("Version", "")
+    size = int(found.get("Size", "0") or "0")
+
+    if (
+        not filename.startswith("pool/main/g/google-chrome-stable/")
+        or not filename.endswith("_arm64.deb")
+        or ".." in filename
+        or not re.match(r"^[0-9a-f]{64}$", sha256_hex)
+        or not (30_000_000 <= size <= 350_000_000)
+    ):
+        raise ValueError("Invalid Google Chrome package metadata")
+
+    return {
+        "version": version,
+        "filename": filename,
+        "url": f"{GOOGLE_CHROME_DEB_BASE}/{filename}",
+        "size": size,
+        "sha256": sha256_hex,
+    }
+
+
+def _extract_widevine_from_deb(deb_path: Path, dest_dir: Path) -> Dict[str, Any]:
+    """Pure-Python allowlist-only extraction of WidevineCdm from an official Chrome .deb."""
+    allowed_rel_files = {
+        "manifest.json": 512 * 1024,
+        "LICENSE": 512 * 1024,
+        "_platform_specific/linux_arm64/libwidevinecdm.so": 45 * 1024 * 1024,
+        "_platform_specific/linux_arm64/libwidevinecdm.so.sig": 512 * 1024,
+    }
+    prefix = "opt/google/chrome/WidevineCdm/"
+
+    with deb_path.open("rb") as fh:
+        magic = fh.read(8)
+        if magic != b"!<arch>\n":
+            raise ValueError("Invalid .deb archive magic")
+
+        data_offset = -1
+        data_size = 0
+        data_comp = ""
+        while True:
+            hdr = fh.read(60)
+            if not hdr or len(hdr) < 60:
+                break
+            if hdr[58:60] != b"`\n":
+                raise ValueError("Corrupt .deb ar header")
+            name = hdr[0:16].decode("ascii", errors="replace").strip().rstrip("/")
+            size = int(hdr[48:58].decode("ascii", errors="replace").strip())
+            pos = fh.tell()
+            if name in ("data.tar.xz", "data.tar.gz", "data.tar.bz2"):
+                data_offset = pos
+                data_size = size
+                data_comp = name.rsplit(".", 1)[1]
+                break
+            fh.seek(pos + size + (size % 2))
+
+        if data_offset < 0:
+            raise ValueError("No supported data.tar.* member found in .deb")
+
+        class _BoundedSlice(io.RawIOBase):
+            def __init__(self, raw, start: int, length: int) -> None:
+                self._raw = raw
+                self._raw.seek(start)
+                self._rem = length
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, b) -> int:
+                if self._rem <= 0:
+                    return 0
+                mv = memoryview(b).cast("B")
+                n = min(len(mv), self._rem)
+                data = self._raw.read(n)
+                got = len(data)
+                mv[:got] = data
+                self._rem -= got
+                return got
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        extracted: List[str] = []
+
+        bounded = io.BufferedReader(_BoundedSlice(fh, data_offset, data_size), buffer_size=131072)
+        if data_comp == "xz":
+            decompressed = lzma.LZMAFile(bounded, mode="r")
+            tar_mode = "r|"
+        elif data_comp == "gz":
+            decompressed = bounded
+            tar_mode = "r|gz"
+        else:
+            decompressed = bounded
+            tar_mode = "r|bz2"
+
+        try:
+            with tarfile.open(fileobj=decompressed, mode=tar_mode) as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    clean = member.name.lstrip("./").lstrip("/")
+                    if not clean.startswith(prefix):
+                        continue
+                    rel = clean[len(prefix):]
+                    if ".." in rel.split("/") or rel.startswith("/"):
+                        raise ValueError(f"Unsafe Widevine archive path: {member.name}")
+                    max_sz = allowed_rel_files.get(rel)
+                    if max_sz is None:
+                        continue
+                    if member.size <= 0 or member.size > max_sz:
+                        raise ValueError(f"Unexpected file size for {rel}: {member.size}")
+                    src_f = tf.extractfile(member)
+                    if src_f is None:
+                        continue
+                    out_path = dest_dir / rel
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    with out_path.open("wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f, length=65536)
+                    os.chmod(str(out_path), 0o755 if rel.endswith(".so") else 0o644)
+                    extracted.append(rel)
+        finally:
+            if data_comp == "xz":
+                try:
+                    decompressed.close()
+                except Exception:
+                    pass
+
+    mf_path = dest_dir / "manifest.json"
+    so_path = dest_dir / "_platform_specific" / "linux_arm64" / "libwidevinecdm.so"
+    if not mf_path.is_file() or not so_path.is_file():
+        raise ValueError("WidevineCdm files missing from Google Chrome arm64 package")
+
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    ver = str(mf.get("version") or "").strip()
+    if not re.match(r"^[0-9]+(\.[0-9]+){1,4}$", ver):
+        raise ValueError(f"Invalid Widevine manifest version: {ver}")
+
+    if not _is_elf_aarch64(so_path):
+        raise ValueError("Extracted libwidevinecdm.so is not a valid 64-bit ARM64 ELF binary")
+
+    h = hashlib.sha256()
+    with so_path.open("rb") as sf:
+        for chunk in iter(lambda: sf.read(65536), b""):
+            h.update(chunk)
+
+    return {
+        "version": ver,
+        "cdmSha256": h.hexdigest(),
+        "files": extracted,
+    }
+
+
+def install_widevine_drm() -> Dict[str, Any]:
+    global _WIDEVINE_INSTALLING
+    with _WIDEVINE_LOCK:
+        if _WIDEVINE_INSTALLING:
+            return {"ok": False, "error": "Widevine installation already running"}
+        _WIDEVINE_INSTALLING = True
+
+    def _worker() -> None:
+        global _WIDEVINE_INSTALLING
+        tmp_dir = ENGINE_DIR / ".widevine_tmp"
+        try:
+            _ensure_dirs()
+            _emit("drmInstallProgress", {
+                "stage": "metadata",
+                "percent": 5,
+                "message": "Verifying Google Chrome ARM64 APT metadata...",
+            })
+            meta = _fetch_google_chrome_arm64_manifest()
+
+            if tmp_dir.exists():
+                shutil.rmtree(str(tmp_dir), ignore_errors=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            deb_path = tmp_dir / "chrome_arm64.deb"
+
+            url = meta["url"]
+            expected_size = int(meta["size"])
+            expected_sha = str(meta["sha256"]).lower()
+            if not url.startswith(ALLOWED_WIDEVINE_PREFIXES):
+                raise ValueError("Blocked non-Google download URL")
+
+            req = urllib.request.Request(url, headers={"User-Agent": "Tech-Web-DRM-Updater/1.0"})
+            h = hashlib.sha256()
+            total_read = 0
+            last_pct = -1
+            with urllib.request.urlopen(req, timeout=90) as resp, deb_path.open("wb") as out:
+                final_url = resp.geturl()
+                if not final_url.startswith(ALLOWED_WIDEVINE_PREFIXES):
+                    raise ValueError(f"Blocked redirect: {final_url}")
+                while True:
+                    chunk = resp.read(131072)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > expected_size + 1024:
+                        raise ValueError("Downloaded .deb exceeded expected size")
+                    h.update(chunk)
+                    out.write(chunk)
+                    pct = 10 + int(min(1.0, total_read / max(1, expected_size)) * 65)
+                    if pct != last_pct and (pct % 5 == 0 or pct >= 75):
+                        last_pct = pct
+                        mb_done = total_read / (1024.0 * 1024.0)
+                        mb_tot = expected_size / (1024.0 * 1024.0)
+                        _emit("drmInstallProgress", {
+                            "stage": "downloading",
+                            "percent": pct,
+                            "message": f"Downloading Google Widevine package ({mb_done:.1f} / {mb_tot:.1f} MB)...",
+                        })
+
+            _emit("drmInstallProgress", {
+                "stage": "verifying",
+                "percent": 78,
+                "message": "Verifying SHA-256 signature...",
+            })
+            actual_sha = h.hexdigest().lower()
+            if total_read != expected_size or actual_sha != expected_sha:
+                raise ValueError("SHA-256 or byte size mismatch for Google Chrome ARM64 package!")
+
+            _emit("drmInstallProgress", {
+                "stage": "extracting",
+                "percent": 85,
+                "message": "Extracting sandboxed WidevineCdm (linux_arm64)...",
+            })
+            staging = ENGINE_DIR / "widevine.new"
+            backup = ENGINE_DIR / "widevine.old"
+            if staging.exists():
+                shutil.rmtree(str(staging), ignore_errors=True)
+            info = _extract_widevine_from_deb(deb_path, staging)
+
+            if backup.exists():
+                shutil.rmtree(str(backup), ignore_errors=True)
+            if WIDEVINE_DIR.exists():
+                WIDEVINE_DIR.rename(backup)
+            staging.rename(WIDEVINE_DIR)
+            if backup.exists():
+                shutil.rmtree(str(backup), ignore_errors=True)
+
+            now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+            _write_json(
+                WIDEVINE_META_FILE,
+                {
+                    "version": info["version"],
+                    "chromeVersion": meta["version"],
+                    "debSha256": expected_sha,
+                    "cdmSha256": info["cdmSha256"],
+                    "files": info["files"],
+                    "installedAt": now_iso,
+                },
+                mode=0o644,
+            )
+
+            settings = _read_json(SETTINGS_FILE, {})
+            settings["drmEnabled"] = True
+            _write_json(SETTINGS_FILE, settings, mode=0o644)
+            _sync_profile_widevine_hints(True)
+
+            shutil.rmtree(str(tmp_dir), ignore_errors=True)
+            with _WIDEVINE_LOCK:
+                _WIDEVINE_INSTALLING = False
+            st = get_drm_status()
+            _emit("drmInstallFinished", {"ok": True, "status": st, "error": ""})
+        except Exception as exc:
+            shutil.rmtree(str(tmp_dir), ignore_errors=True)
+            with _WIDEVINE_LOCK:
+                _WIDEVINE_INSTALLING = False
+            err_msg = str(exc).strip() or type(exc).__name__
+            _emit("drmInstallFinished", {"ok": False, "status": get_drm_status(), "error": err_msg})
+        finally:
+            with _WIDEVINE_LOCK:
+                _WIDEVINE_INSTALLING = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+def probe_drm_support() -> Dict[str, Any]:
+    """Run a live sandboxed Chromium EME + MSE codec self-test on 127.0.0.1."""
+    st = get_drm_status()
+    chrom = ROOTFS_DIR / "usr" / "lib" / "chromium" / "chromium"
+    if not chrom.is_file():
+        return {"ok": False, "error": "Chromium engine is not installed"}
+
+    probe_html = """<!doctype html><html><body><pre id="out">PENDING</pre><script>
+(async () => {
+  const mseCodecs = [
+    'video/mp4; codecs="avc1.42E01E"',
+    'video/mp4; codecs="avc1.640028"',
+    'audio/mp4; codecs="mp4a.40.2"',
+    'video/webm; codecs="vp9"',
+    'video/webm; codecs="av01.0.04M.08"',
+    'audio/webm; codecs="opus"'
+  ];
+  const mse = {};
+  for (const c of mseCodecs) {
+    mse[c] = (typeof MediaSource !== 'undefined') ? MediaSource.isTypeSupported(c) : false;
+  }
+  const out = { mse, widevine: false, widevineCenc: false, widevineCbcs: false, clearKey: false, widevineErr: '' };
+  if (navigator.requestMediaKeySystemAccess) {
+    try {
+      await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+        initDataTypes: ['cenc'],
+        audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"', robustness: 'SW_SECURE_CRYPTO' }],
+        videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"', robustness: 'SW_SECURE_CRYPTO' }]
+      }]);
+      out.widevine = true;
+      out.widevineCenc = true;
+    } catch (e) {
+      out.widevineErr = String(e && e.message || e);
+    }
+    try {
+      await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+        initDataTypes: ['cenc'],
+        audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"', encryptionScheme: 'cbcs', robustness: 'SW_SECURE_CRYPTO' }],
+        videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.640028"', encryptionScheme: 'cbcs', robustness: 'SW_SECURE_CRYPTO' }]
+      }]);
+      out.widevineCbcs = true;
+    } catch (e) {}
+    try {
+      await navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{
+        initDataTypes: ['cenc'],
+        videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }]
+      }]);
+      out.clearKey = true;
+    } catch (e) {}
+  }
+  document.getElementById('out').textContent = JSON.stringify(out);
+})();
+</script></body></html>"""
+
+    class _ProbeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = probe_html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    prof_tmp = ENGINE_DIR / f".drm_probe_{os.getpid()}"
+    try:
+        if prof_tmp.exists():
+            shutil.rmtree(str(prof_tmp), ignore_errors=True)
+        prof_tmp.mkdir(parents=True, exist_ok=True)
+        use_wv = bool(st["installed"] and st["enabled"])
+        if use_wv:
+            wv_hint_dir = prof_tmp / "WidevineCdm"
+            wv_hint_dir.mkdir(parents=True, exist_ok=True)
+            (wv_hint_dir / "latest-component-updated-widevine-cdm").write_text(
+                json.dumps({"LastBundledVersion": st["version"], "Path": "/usr/lib/chromium/WidevineCdm"}),
+                encoding="utf-8",
+            )
+
+        wv_host_arg = str(WIDEVINE_DIR) if use_wv else ""
+        script = r"""
+set -e
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+ROOTFS="$1"; PROF="$2"; WV="$3"; PORT="$4"
+mount --make-rprivate / 2>/dev/null || true
+mkdir -p "$ROOTFS/oldroot" "$ROOTFS/tmp" "$ROOTFS/techweb-probe-prof"
+mount --bind "$ROOTFS" "$ROOTFS"
+mount --rbind /proc "$ROOTFS/proc" 2>/dev/null || true
+mount --rbind /dev "$ROOTFS/dev" 2>/dev/null || true
+mount --bind "$PROF" "$ROOTFS/techweb-probe-prof"
+if [ -n "$WV" ] && [ -d "$WV" ]; then
+    mkdir -p "$ROOTFS/usr/lib/chromium/WidevineCdm"
+    mount --bind "$WV" "$ROOTFS/usr/lib/chromium/WidevineCdm"
+    mount -o remount,bind,ro "$ROOTFS/usr/lib/chromium/WidevineCdm" 2>/dev/null || true
+fi
+cd "$ROOTFS"
+pivot_root . oldroot
+umount -l /oldroot 2>/dev/null || true
+exec /usr/bin/env -i HOME=/techweb-probe-prof PATH=/usr/bin:/bin LANG=C.UTF-8 \
+    /usr/lib/chromium/chromium \
+    --headless --disable-gpu --no-first-run \
+    --user-data-dir=/techweb-probe-prof \
+    --virtual-time-budget=4000 \
+    --dump-dom "http://127.0.0.1:${PORT}/"
+"""
+        res = subprocess.run(
+            ["unshare", "-U", "-c", "--keep-caps", "-m", "/bin/sh", "-c", script, "_", str(ROOTFS_DIR), str(prof_tmp), wv_host_arg, str(port)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+        html_out = res.stdout.decode("utf-8", errors="replace")
+        m = re.search(r'<pre id="out">(.*?)</pre>', html_out, re.DOTALL)
+        if not m:
+            return {"ok": False, "error": "Chromium EME probe returned no result"}
+        raw_json = m.group(1).replace("&quot;", '"').replace("&amp;", "&").strip()
+        if raw_json == "PENDING":
+            return {"ok": False, "error": "EME probe timed out before completing"}
+        parsed = json.loads(raw_json)
+        return {
+            "ok": True,
+            "widevine": bool(parsed.get("widevine")),
+            "widevineCenc": bool(parsed.get("widevineCenc")),
+            "widevineCbcs": bool(parsed.get("widevineCbcs")),
+            "widevineErr": str(parsed.get("widevineErr") or ""),
+            "clearKey": bool(parsed.get("clearKey")),
+            "mse": parsed.get("mse") or {},
+            "drmEnabled": st["enabled"],
+            "widevineInstalled": st["installed"],
+            "widevineVersion": st["version"],
+            "securityLevel": st["securityLevel"],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        shutil.rmtree(str(prof_tmp), ignore_errors=True)
+
+
+def run_drm_probe_async() -> Dict[str, Any]:
+    def _worker() -> None:
+        res = probe_drm_support()
+        _emit("drmProbeFinished", res)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"ok": True, "started": True}

@@ -63,6 +63,10 @@ Page {
                 onClicked: pageStack.push(appWindow.pageUrl("pages/UpdatePage.qml"))
             }
             MenuItem {
+                text: appWindow.tr("drm_menu")
+                onClicked: pageStack.push(appWindow.pageUrl("pages/DrmPage.qml"))
+            }
+            MenuItem {
                 text: appWindow.tr("graphics_profile")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/GraphicsProfilePage.qml"))
             }
