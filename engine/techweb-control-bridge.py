@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -355,7 +356,21 @@ class RendererPowerManager:
             return {"ok": True, "resumedCount": resumed}
 
 
-def make_handler(ctrl: ControlState, power: RendererPowerManager):
+def _load_sailfish_sensors():
+    try:
+        mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "techweb-sailfish-sensors.py")
+        if os.path.isfile(mod_path):
+            spec = importlib.util.spec_from_file_location("techweb_sailfish_sensors", mod_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod.SailfishSensorBridge()
+    except Exception:
+        pass
+    return None
+
+
+def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any = None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -417,6 +432,27 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager):
                     except Exception:
                         bms = []
                 self._send_json({"ok": True, "bookmarks": bms})
+            elif path == "/sensors/status":
+                if sensors is not None:
+                    self._send_json(sensors.get_status())
+                else:
+                    self._send_json({"ok": False, "error": "Sensor bridge unavailable"})
+            elif path == "/sensors/location":
+                if sensors is None:
+                    self._send_json({"ok": False, "code": 2, "message": "Sensor bridge unavailable"})
+                else:
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    hi = str((qs.get("highAccuracy") or ["0"])[0]).lower() in ("1", "true", "yes")
+                    try:
+                        mw = float((qs.get("maxWait") or ["3.0"])[0])
+                    except Exception:
+                        mw = 3.0
+                    self._send_json(sensors.get_location(high_accuracy=hi, max_wait=mw))
+            elif path == "/sensors/motion":
+                if sensors is None:
+                    self._send_json({"ok": False, "allowed": False})
+                else:
+                    self._send_json(sensors.get_motion_snapshot())
             else:
                 self._send_json({"ok": False, "error": "Not found"}, 404)
 
@@ -521,6 +557,11 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager):
     return Handler
 
 
+class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         sys.exit("Usage: techweb-control-bridge.py <bridge_port> [initial_url] [initial_title]")
@@ -529,23 +570,31 @@ def main() -> None:
     init_title = sys.argv[3] if len(sys.argv) > 3 else "Tech-Web"
     ctrl = ControlState(init_url, init_title)
     power = RendererPowerManager()
+    sensors = _load_sailfish_sensors()
     atexit.register(power.wake_renderers)
+    if sensors is not None:
+        atexit.register(sensors.close)
 
     def _on_sig(_signum, _frame):
-        power.wake_renderers()
-        sys.exit(0)
+        try:
+            power.wake_renderers()
+            if sensors is not None:
+                sensors.close()
+        finally:
+            os._exit(0)
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", bridge_port), make_handler(ctrl, power))
-    srv.daemon_threads = True
+    srv = _ReusableThreadingHTTPServer(("127.0.0.1", bridge_port), make_handler(ctrl, power, sensors))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         power.wake_renderers()
+        if sensors is not None:
+            sensors.close()
 
 
 if __name__ == "__main__":

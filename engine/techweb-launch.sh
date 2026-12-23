@@ -239,6 +239,40 @@ if [ -d "${SCRIPT_DIR}/techweb-control-ext" ]; then
     mkdir -p "$EXT_DIR"
     cp -r "${SCRIPT_DIR}/techweb-control-ext/"* "$EXT_DIR/"
     printf 'const TECHWEB_BRIDGE_URL = "http://127.0.0.1:%s";\n' "$BRIDGE_PORT" > "${EXT_DIR}/config.js"
+    # Keep MV3 manifest version in sync with VERSION and invalidate stale Service Worker ScriptCache
+    # whenever extension files change (never touches cookies, logins, bookmarks, or browsing history).
+    python3 - "${EXT_DIR}" "${SCRIPT_DIR}/../VERSION" "${USER_DATA_HOST}" << 'PY' 2>/dev/null || true
+import hashlib, json, os, re, shutil, sys
+ext_dir, ver_path, prof_dir = sys.argv[1:4]
+mf_path = os.path.join(ext_dir, "manifest.json")
+if os.path.isfile(mf_path):
+    data = json.load(open(mf_path, "r", encoding="utf-8"))
+    nums = [0, 2, 3, 0]
+    if os.path.isfile(ver_path):
+        found = re.findall(r"[0-9]+", open(ver_path, "r", encoding="utf-8").read())
+        for i in range(min(4, len(found))):
+            nums[i] = min(65535, int(found[i]))
+    data["version"] = ".".join(str(x) for x in nums)
+    json.dump(data, open(mf_path, "w", encoding="utf-8"), indent=2)
+
+h = hashlib.sha256()
+for fname in sorted(os.listdir(ext_dir)):
+    fpath = os.path.join(ext_dir, fname)
+    if os.path.isfile(fpath):
+        h.update(fname.encode("utf-8"))
+        h.update(open(fpath, "rb").read())
+sig = h.hexdigest()
+sig_file = os.path.join(prof_dir, ".techweb_ext_sig")
+prev = open(sig_file, "r", encoding="utf-8").read().strip() if os.path.isfile(sig_file) else ""
+if sig != prev:
+    sw_dir = os.path.join(prof_dir, "Default", "Service Worker")
+    for sub in ("ScriptCache", "Database"):
+        p = os.path.join(sw_dir, sub)
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+    with open(sig_file, "w", encoding="utf-8") as fh:
+        fh.write(sig + "\n")
+PY
 fi
 
 # If this profile is ALREADY alive, NEVER kill an active session (e.g. mid-login / 2FA screen)!
@@ -333,18 +367,20 @@ with open(dst, "w", encoding="utf-8") as f:
     f.write(txt)
 PY
 
+    OPT_QT5_QML="/opt/qt5/lib64/qt5/qml"
+    [ -d "$OPT_QT5_QML" ] || OPT_QT5_QML="/opt/qt5/lib/qt5/qml"
     env -u QMLSCENE_DEVICE -u QT_QUICK_BACKEND -u QT_IM_MODULE \
         -u QT_WAYLAND_RESIZE_AFTER_SWAP -u QT_WAYLAND_COMPOSITOR_NO_THROTTLE \
         LD_LIBRARY_PATH="/opt/qt5/lib64:/opt/qt5/lib:${LD_LIBRARY_PATH:-}" \
-        QML2_IMPORT_PATH="/opt/qt5/lib64/qt5/qml:/opt/qt5/qml" \
-        QT_PLUGIN_PATH="/opt/qt5/lib64/qt5/plugins:/opt/qt5/plugins" \
+        QML2_IMPORT_PATH="/opt/qt5/lib64/qt5/qml:/opt/qt5/lib/qt5/qml:/opt/qt5/qml" \
+        QT_PLUGIN_PATH="/opt/qt5/lib64/qt5/plugins:/opt/qt5/lib/qt5/plugins:/opt/qt5/plugins" \
         QSG_RENDER_LOOP="basic" \
         QT_QPA_PLATFORM="wayland" \
         QT_WAYLAND_SHELL_INTEGRATION="wl-shell" \
         QT_WAYLAND_DISABLE_WINDOWDECORATION="1" \
         WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-../../display/wayland-0}" \
         "$QML_VIEW_BIN" \
-            -I /opt/qt5/lib64/qt5/qml \
+            -I "$OPT_QT5_QML" \
             "$COMP_QML" \
             >>"$LOG_FILE" 2>&1 &
     COMPOSITOR_PID=$!
@@ -361,7 +397,7 @@ run_chromium_once() {
     if [ "$UA_MODE" = "mobile" ]; then
         ua_str="Mozilla/5.0 (Linux; Android 14; SailfishOS; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 TechWeb/0.1"
     else
-        ua_str="Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 TechWeb/0.1"
+        ua_str="Mozilla/5.0 (X11; Linux $(uname -m)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 TechWeb/0.1"
     fi
 
     USE_PIVOT=0

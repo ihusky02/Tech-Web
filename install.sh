@@ -47,6 +47,8 @@ if [ -f "${APP_DIR}/${APP_NAME}-view.desktop" ]; then
 fi
 if [ -x /opt/qt5/bin/qmlscene ]; then
     ln -sf /opt/qt5/bin/qmlscene "/usr/bin/${APP_NAME}-view"
+else
+    echo "NOTE: /opt/qt5/bin/qmlscene not found. On official Sailfish OS devices (Jolla C2, Xperia 10 II-V, XA2), install opt-qt5-qtwayland from SailfishOS:Chum."
 fi
 
 for sz in 86 108 128 172; do

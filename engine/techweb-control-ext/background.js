@@ -147,7 +147,7 @@ chrome.tabs.onActivated.addListener(() => pushTabsState());
 chrome.tabs.onCreated.addListener(() => pushTabsState());
 chrome.tabs.onRemoved.addListener(() => pushTabsState());
 
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg) return;
   if (msg.type === "focus") {
     postJson("/ext/focus", {
@@ -157,6 +157,26 @@ chrome.runtime.onMessage.addListener((msg) => {
     });
   } else if (msg.type === "nav") {
     executeCommand({ action: msg.dir === "forward" ? "forward" : "back" });
+  } else if (msg.type === "sensor") {
+    const kind = String(msg.kind || "");
+    const params = msg.params || {};
+    let endpoint = "";
+    if (kind === "location") {
+      const hi = params.highAccuracy ? "1" : "0";
+      const mw = Number(params.maxWait) || 3.0;
+      endpoint = `/sensors/location?highAccuracy=${hi}&maxWait=${encodeURIComponent(String(mw))}`;
+    } else if (kind === "motion") {
+      endpoint = "/sensors/motion";
+    }
+    if (!endpoint) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    fetch(BRIDGE + endpoint, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : { ok: false, code: 2 }))
+      .then((data) => sendResponse(data || { ok: false }))
+      .catch(() => sendResponse({ ok: false, code: 2, message: "Bridge unreachable" }));
+    return true;
   }
 });
 
@@ -171,6 +191,17 @@ if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener(() => {
     pollLoop();
   });
+}
+
+if (chrome.scripting && chrome.scripting.registerContentScripts) {
+  chrome.scripting.registerContentScripts([{
+    id: "techweb-main-sensors",
+    matches: ["<all_urls>"],
+    js: ["page-sensors.js"],
+    runAt: "document_start",
+    world: "MAIN",
+    allFrames: true
+  }]).catch(() => {});
 }
 
 pushTabsState();

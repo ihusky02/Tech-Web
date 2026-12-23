@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Tech-Web Shell Bridge",
-  "version": "0.2.2",
+  "version": "0.2.3.8",
   "description": "Connects Tech-Web Sailfish OS mobile bottom bar, touch keyboard, and lightweight ad/tracker blocker.",
   "permissions": [
     "tabs",
     "alarms",
-    "declarativeNetRequest"
+    "declarativeNetRequest",
+    "scripting"
   ],
   "declarative_net_request": {
     "rule_resources": [
@@ -29,6 +30,13 @@
       "matches": ["https://reddit.com/*", "https://*.reddit.com/*"],
       "css": ["mobile-unblock.css"],
       "run_at": "document_start"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["page-sensors.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
     },
     {
       "matches": ["<all_urls>"],

@@ -593,4 +593,55 @@
     document.addEventListener("click", handleAdCloseEvent, true);
     document.addEventListener("touchend", handleAdCloseEvent, { capture: true, passive: false });
   })();
+
+  // Isolated-world relay for Sailfish OS Geolocation & Motion/Orientation sensors
+  // (Uses window.postMessage for cross-world structured clone and independently verifies Permissions API)
+  (function initSailfishSensorRelay() {
+    function reply(id, payload) {
+      window.postMessage({ __twSensorRes: true, id: id, payload: payload || { ok: false } }, "*");
+    }
+
+    window.addEventListener("message", async (ev) => {
+      if (ev.source !== window) return;
+      const d = ev.data;
+      if (!d || d.__twSensorReq !== true || typeof d.id !== "number" || !d.kind) return;
+
+      if (d.kind === "location") {
+        if (!window.isSecureContext) {
+          reply(d.id, { ok: false, code: 1, message: "Only secure origins are allowed" });
+          return;
+        }
+        try {
+          if (navigator.permissions && navigator.permissions.query) {
+            const st = await navigator.permissions.query({ name: "geolocation" });
+            if (!st || st.state !== "granted") {
+              reply(d.id, { ok: false, code: 1, message: "User denied Geolocation" });
+              return;
+            }
+          } else {
+            reply(d.id, { ok: false, code: 1, message: "Permissions API unavailable" });
+            return;
+          }
+        } catch (e) {
+          reply(d.id, { ok: false, code: 1, message: "Permission check failed" });
+          return;
+        }
+      }
+
+      try {
+        chrome.runtime.sendMessage(
+          { type: "sensor", kind: String(d.kind), params: d.params || {} },
+          (resp) => {
+            if (chrome.runtime.lastError) {
+              reply(d.id, { ok: false, code: 2, message: "Bridge unavailable" });
+            } else {
+              reply(d.id, resp || { ok: false });
+            }
+          }
+        );
+      } catch (e) {
+        reply(d.id, { ok: false, code: 2, message: "Extension context error" });
+      }
+    });
+  })();
 })();
