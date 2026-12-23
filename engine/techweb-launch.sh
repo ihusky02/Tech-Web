@@ -28,6 +28,7 @@ CRASH_STATE="${DATA_DIR}/gpu_crash_count"
 LOG_FILE="${DATA_DIR}/engine_last.log"
 
 URL="https://duckduckgo.com"
+URL_EXPLICIT="false"
 PROFILE_NAME="default"
 WEBAPP_ID=""
 TITLE="Tech-Web"
@@ -39,7 +40,7 @@ WINDOW_H="2340"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --url)       URL="${2:-$URL}"; shift 2 ;;
+        --url)       URL="${2:-$URL}"; URL_EXPLICIT="true"; shift 2 ;;
         --profile)   PROFILE_NAME="${2:-default}"; shift 2 ;;
         --webapp-id) WEBAPP_ID="${2:-}"; shift 2 ;;
         --title)     TITLE="${2:-Tech-Web}"; shift 2 ;;
@@ -245,9 +246,9 @@ fi
 if [ -f "$PID_FILE" ]; then
     ALIVE_COMP="$(sed -n '2p' "$PID_FILE" 2>/dev/null || true)"
     if [ -n "$ALIVE_COMP" ] && kill -0 "$ALIVE_COMP" 2>/dev/null && [ -S "${HOST_XDG_RT}/${SOCK_NAME}" ]; then
-        REUSED="$(python3 - "$BRIDGE_PORT" "$URL" "$IS_WEBAPP_BOOL" << 'PY'
+        REUSED="$(python3 - "$BRIDGE_PORT" "$URL" "$IS_WEBAPP_BOOL" "$URL_EXPLICIT" << 'PY'
 import json, sys, urllib.request
-bport, url, is_wa = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "true"
+bport, url, is_wa, url_explicit = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true"
 base = f"http://127.0.0.1:{bport}"
 try:
     st = json.loads(urllib.request.urlopen(f"{base}/state", timeout=1.5).read().decode())
@@ -257,9 +258,9 @@ try:
     # Ask compositor to bring live window to front
     req = urllib.request.Request(f"{base}/raise", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
     urllib.request.urlopen(req, timeout=1.5).read()
-    # Reuse the running shared session: bring to front and focus/open the requested WebApp or URL tab
+    # Only navigate if caller explicitly passed a URL (or launched a WebApp tile); tapping Tech-Web icon just raises!
     cur = str(st.get("url") or "")
-    if url and (is_wa or url.rstrip("/") != cur.rstrip("/")):
+    if url_explicit and url and (is_wa or url.rstrip("/") != cur.rstrip("/")):
         req2 = urllib.request.Request(f"{base}/open-app", data=json.dumps({"url": url}).encode(), headers={"Content-Type": "application/json"}, method="POST")
         urllib.request.urlopen(req2, timeout=1.5).read()
     print("REUSED")

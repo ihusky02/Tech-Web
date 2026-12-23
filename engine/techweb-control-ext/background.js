@@ -90,6 +90,8 @@ async function executeCommand(cmd) {
         }
         if (match) {
           await chrome.tabs.update(match.id, { active: true });
+        } else if (tab) {
+          await chrome.tabs.update(tab.id, { url: targetUrl });
         } else {
           await chrome.tabs.create({ url: targetUrl, active: true });
         }
