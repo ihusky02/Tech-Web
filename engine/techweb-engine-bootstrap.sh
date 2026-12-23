@@ -88,6 +88,7 @@ chroot '${ROOTFS}.new' /usr/bin/env -i \
         apt-get update && \
         apt-get install -y --no-install-recommends \
             chromium \
+            chromium-l10n \
             libegl1 \
             libegl-mesa0 \
             libgl1-mesa-dri \

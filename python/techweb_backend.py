@@ -2200,3 +2200,112 @@ def run_drm_probe_async() -> Dict[str, Any]:
 
     threading.Thread(target=_worker, daemon=True).start()
     return {"ok": True, "started": True}
+
+
+# ============================================================================
+# 8. Site Permissions & Device Sensors Control
+# ============================================================================
+
+DEFAULT_SITE_PERMISSIONS: Dict[str, int] = {
+    "geolocation": 3,          # 3 = Ask, 2 = Block, 1 = Allow
+    "media_stream_camera": 3,  # Ask
+    "media_stream_mic": 3,     # Ask
+    "sensors": 2,              # 2 = Block by default (accelerometer/gyroscope/light), 1 = Allow
+    "notifications": 2,        # Block by default
+    "clipboard": 3,            # Ask
+}
+
+_PERM_ALLOWED_VALUES: Dict[str, Tuple[int, ...]] = {
+    "geolocation": (1, 2, 3),
+    "media_stream_camera": (1, 2, 3),
+    "media_stream_mic": (1, 2, 3),
+    "sensors": (1, 2),
+    "notifications": (1, 2, 3),
+    "clipboard": (1, 2, 3),
+}
+
+
+def _apply_permissions_to_profile(perms: Dict[str, int], clear_exceptions: bool = False) -> None:
+    def_dir = PROFILES_DIR / "default" / "Default"
+    pref_path = def_dir / "Preferences"
+    try:
+        def_dir.mkdir(parents=True, exist_ok=True)
+        data = json.loads(pref_path.read_text(encoding="utf-8")) if pref_path.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+        prof = data.get("profile")
+        if not isinstance(prof, dict):
+            prof = {}
+            data["profile"] = prof
+        dcs = prof.get("default_content_setting_values")
+        if not isinstance(dcs, dict):
+            dcs = {}
+            prof["default_content_setting_values"] = dcs
+        for k, v in perms.items():
+            dcs[k] = int(v)
+        if clear_exceptions:
+            cs = prof.get("content_settings")
+            if isinstance(cs, dict):
+                exc = cs.get("exceptions")
+                if isinstance(exc, dict):
+                    for k in DEFAULT_SITE_PERMISSIONS.keys():
+                        exc[k] = {}
+        tmp = pref_path.with_suffix(".perm.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(pref_path)
+    except Exception:
+        pass
+
+
+def get_site_permissions() -> Dict[str, Any]:
+    _ensure_dirs()
+    settings = _read_json(SETTINGS_FILE, {})
+    saved = settings.get("sitePermissions") if isinstance(settings.get("sitePermissions"), dict) else {}
+    perms: Dict[str, int] = {}
+    for k, default_v in DEFAULT_SITE_PERMISSIONS.items():
+        try:
+            v = int(saved.get(k, default_v))
+        except Exception:
+            v = default_v
+        if v not in _PERM_ALLOWED_VALUES[k]:
+            v = default_v
+        perms[k] = v
+    return {"ok": True, "permissions": perms}
+
+
+def save_site_permissions(
+    geolocation: int = 3,
+    camera: int = 3,
+    mic: int = 3,
+    sensors: int = 2,
+    notifications: int = 2,
+    clipboard: int = 3,
+) -> Dict[str, Any]:
+    _ensure_dirs()
+    raw = {
+        "geolocation": geolocation,
+        "media_stream_camera": camera,
+        "media_stream_mic": mic,
+        "sensors": sensors,
+        "notifications": notifications,
+        "clipboard": clipboard,
+    }
+    perms: Dict[str, int] = {}
+    for k, default_v in DEFAULT_SITE_PERMISSIONS.items():
+        try:
+            v = int(raw[k])
+        except Exception:
+            v = default_v
+        perms[k] = v if v in _PERM_ALLOWED_VALUES[k] else default_v
+
+    settings = _read_json(SETTINGS_FILE, {})
+    settings["sitePermissions"] = perms
+    _write_json(SETTINGS_FILE, settings, mode=0o644)
+    _apply_permissions_to_profile(perms, clear_exceptions=False)
+    return {"ok": True, "permissions": perms}
+
+
+def clear_site_permission_overrides() -> Dict[str, Any]:
+    cur = get_site_permissions()["permissions"]
+    _apply_permissions_to_profile(cur, clear_exceptions=True)
+    return {"ok": True, "permissions": cur}

@@ -54,6 +54,17 @@ done
 
 mkdir -p "$DATA_DIR" "$PROFILES_DIR"
 
+# Ensure WAYLAND_DISPLAY is populated when launched directly from Sailfish App Grid
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    if [ -S /run/display/wayland-0 ]; then
+        WAYLAND_DISPLAY="../../display/wayland-0"
+        export WAYLAND_DISPLAY
+    elif [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-0" ]; then
+        WAYLAND_DISPLAY="wayland-0"
+        export WAYLAND_DISPLAY
+    fi
+fi
+
 if [ ! -x "${ROOTFS}/usr/bin/chromium" ]; then
     echo "ERROR: Tech-Web Chromium engine is not installed yet. Run Install Engine inside Tech-Web." >&2
     exit 2
@@ -433,10 +444,10 @@ run_chromium_once() {
         target_sock="wayland-0"
     fi
 
-    # Sync Chromium profile Accept-Language preference to Sailfish OS system locale before startup
-    python3 - "$USER_DATA_HOST" "$RESOLVED_ACCEPT_LANGS" << 'PY'
+    # Sync Chromium profile Accept-Language and user-selected sensor/permission policies before startup
+    python3 - "$USER_DATA_HOST" "$RESOLVED_ACCEPT_LANGS" "$SETTINGS_JSON" << 'PY'
 import json, os, sys
-prof_dir, accept_langs = sys.argv[1:3]
+prof_dir, accept_langs, settings_file = sys.argv[1:4]
 def_dir = os.path.join(prof_dir, "Default")
 pref_path = os.path.join(def_dir, "Preferences")
 try:
@@ -447,6 +458,7 @@ try:
             data = json.load(f)
     if not isinstance(data, dict):
         data = {}
+    changed = False
     intl = data.get("intl")
     if not isinstance(intl, dict):
         intl = {}
@@ -454,6 +466,32 @@ try:
     if intl.get("accept_languages") != accept_langs or intl.get("selected_languages") != accept_langs:
         intl["accept_languages"] = accept_langs
         intl["selected_languages"] = accept_langs
+        changed = True
+
+    perms = {"geolocation": 3, "media_stream_camera": 3, "media_stream_mic": 3, "sensors": 2, "notifications": 2, "clipboard": 3}
+    if os.path.isfile(settings_file):
+        try:
+            saved = json.load(open(settings_file, "r", encoding="utf-8")).get("sitePermissions")
+            if isinstance(saved, dict):
+                for k in perms:
+                    if k in saved and int(saved[k]) in (1, 2, 3):
+                        perms[k] = int(saved[k])
+        except Exception:
+            pass
+    prof = data.get("profile")
+    if not isinstance(prof, dict):
+        prof = {}
+        data["profile"] = prof
+    dcs = prof.get("default_content_setting_values")
+    if not isinstance(dcs, dict):
+        dcs = {}
+        prof["default_content_setting_values"] = dcs
+    for k, v in perms.items():
+        if dcs.get(k) != v:
+            dcs[k] = v
+            changed = True
+
+    if changed or not os.path.isfile(pref_path):
         tmp = pref_path + ".twtmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))

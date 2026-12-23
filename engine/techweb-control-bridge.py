@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -335,6 +336,26 @@ def make_handler(ctrl: ControlState):
             elif path == "/raise":
                 seq = ctrl.bump_raise()
                 self._send_json({"ok": True, "raiseSeq": seq})
+            elif path == "/open-settings":
+                try:
+                    env = dict(os.environ)
+                    uid = os.getuid()
+                    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+                    env["XDG_RUNTIME_DIR"] = rt
+                    if not env.get("WAYLAND_DISPLAY"):
+                        env["WAYLAND_DISPLAY"] = "../../display/wayland-0" if os.path.exists("/run/display/wayland-0") else "wayland-0"
+                    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+                        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/dbus/user_bus_socket"
+                    subprocess.Popen(
+                        ["sailfish-qml", "harbour-tech-web"],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    self._send_json({"ok": True})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
             elif path == "/otp/consume":
                 otp = read_validated_otp()
                 _unlink_otp_safely()

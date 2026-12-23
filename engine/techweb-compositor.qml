@@ -30,6 +30,7 @@ WaylandCompositor {
     ]
 
     property var activeToplevel: null
+    property var activeShellItem: null
     property bool addressSheetOpen: false
     property bool webInputOpen: false
     property bool drawerOpen: false
@@ -374,21 +375,21 @@ WaylandCompositor {
                             color: "#38527a"
                         }
 
-                        // Quick actions row (New Tab / Forward / Reload / Close App)
+                        // Quick actions row (New Tab / Reload / Settings / Close App)
                         Row {
                             width: parent.width
-                            spacing: 8 * hostWin.s
+                            spacing: 6 * hostWin.s
 
                             Rectangle {
-                                width: (parent.width - 16 * hostWin.s) / 3
+                                width: (parent.width - 18 * hostWin.s) / 4
                                 height: 46 * hostWin.s
                                 radius: 12 * hostWin.s
                                 color: "#172742"
                                 Text {
                                     anchors.centerIn: parent
-                                    text: "+ Nowa karta"
+                                    text: "+ Karta"
                                     color: "#00e5ff"
-                                    font.pixelSize: 13 * hostWin.s
+                                    font.pixelSize: 12 * hostWin.s
                                     font.bold: true
                                 }
                                 MouseArea {
@@ -406,7 +407,7 @@ WaylandCompositor {
                             }
 
                             Rectangle {
-                                width: (parent.width - 16 * hostWin.s) / 3
+                                width: (parent.width - 18 * hostWin.s) / 4
                                 height: 46 * hostWin.s
                                 radius: 12 * hostWin.s
                                 color: "#172742"
@@ -414,7 +415,7 @@ WaylandCompositor {
                                     anchors.centerIn: parent
                                     text: "↻ Odśwież"
                                     color: "#e6f1ff"
-                                    font.pixelSize: 13 * hostWin.s
+                                    font.pixelSize: 12 * hostWin.s
                                 }
                                 MouseArea {
                                     anchors.fill: parent
@@ -426,7 +427,28 @@ WaylandCompositor {
                             }
 
                             Rectangle {
-                                width: (parent.width - 16 * hostWin.s) / 3
+                                width: (parent.width - 18 * hostWin.s) / 4
+                                height: 46 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: "#172742"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "⚙ Opcje"
+                                    color: "#a8d8ff"
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        compositor.drawerOpen = false
+                                        compositor.bridgeRequest("POST", "/open-settings", {}, null)
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: (parent.width - 18 * hostWin.s) / 4
                                 height: 46 * hostWin.s
                                 radius: 12 * hostWin.s
                                 color: "#2d1826"
@@ -434,7 +456,7 @@ WaylandCompositor {
                                     anchors.centerIn: parent
                                     text: "✕ Zamknij"
                                     color: "#ff6b81"
-                                    font.pixelSize: 13 * hostWin.s
+                                    font.pixelSize: 12 * hostWin.s
                                     font.bold: true
                                 }
                                 MouseArea {
@@ -1709,12 +1731,18 @@ WaylandCompositor {
             }
             sizeFollowsSurface: false
             inputEventsEnabled: true
-            touchEventsEnabled: true
-            focusOnClick: false
+            // CRITICAL: Chromium Views XdgPopup dialogs (Location/Camera/Mic permission bubbles)
+            // expect wl_pointer clicks rather than raw wl_touch; disabling raw touch forwarding
+            // here lets Qt synthesize exact wl_pointer enter/move/press/release clicks on tap!
+            touchEventsEnabled: false
+            focusOnClick: true
             autoCreatePopupItems: false
 
             onSurfaceDestroyed: {
                 destroy()
+                if (compositor.activeShellItem) {
+                    compositor.activeShellItem.forceActiveFocus()
+                }
             }
         }
     }
@@ -1727,6 +1755,7 @@ WaylandCompositor {
             var item = chromeComponent.createObject(surfaceContainer, {
                 "shellSurface": xdgSurface
             })
+            compositor.activeShellItem = item
             if (item) {
                 item.forceActiveFocus()
             }
@@ -1734,10 +1763,14 @@ WaylandCompositor {
         }
 
         onPopupCreated: {
-            popupComponent.createObject(popupContainer, {
+            var pItem = popupComponent.createObject(popupContainer, {
                 "shellSurface": xdgSurface,
                 "xdgPopupObj": popup
             })
+            if (pItem) {
+                pItem.forceActiveFocus()
+                pItem.takeFocus()
+            }
         }
     }
 }

@@ -26,6 +26,11 @@
   },
   "content_scripts": [
     {
+      "matches": ["https://reddit.com/*", "https://*.reddit.com/*"],
+      "css": ["mobile-unblock.css"],
+      "run_at": "document_start"
+    },
+    {
       "matches": ["<all_urls>"],
       "js": ["content.js"],
       "run_at": "document_start",

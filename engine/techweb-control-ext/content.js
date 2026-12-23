@@ -373,5 +373,75 @@
       g2 = null;
       hideSwipeHud();
     }, { capture: true, passive: true });
+
+    // Unblock aggressive Reddit "Get the Reddit app to keep exploring" modal overlays
+    // (including nested Shadow DOM bottom sheets and scroll locks)
+    if (location.hostname === "reddit.com" || location.hostname.endsWith(".reddit.com")) {
+      const unblockReddit = () => {
+        try {
+          const walk = (root, depth) => {
+            if (!root || depth > 5) return;
+            const els = root.querySelectorAll ? root.querySelectorAll("*") : [];
+            for (let i = 0; i < els.length; i++) {
+              const el = els[i];
+              const tag = (el.tagName || "").toLowerCase();
+              if (
+                tag.includes("xpromo") ||
+                tag === "rpl-modal-card" ||
+                (tag === "faceplate-bottom-sheet" && el.hasAttribute("open"))
+              ) {
+                const txt = (el.textContent || "").toLowerCase();
+                if (
+                  tag.includes("xpromo") ||
+                  txt.includes("get the reddit app") ||
+                  txt.includes("open in app") ||
+                  txt.includes("otwórz aplikację") ||
+                  txt.includes("pobierz aplikację") ||
+                  txt.includes("keep exploring")
+                ) {
+                  // Prefer clicking Continue/Close if present, otherwise hide overlay cleanly
+                  const btns = (el.shadowRoot || el).querySelectorAll("button, a");
+                  for (let j = 0; j < btns.length; j++) {
+                    const bt = (btns[j].textContent || "").trim().toLowerCase();
+                    if (bt.includes("continue") || bt.includes("kontynuuj") || bt === "not now" || bt === "close") {
+                      try { btns[j].click(); } catch (e) {}
+                    }
+                  }
+                  el.style.setProperty("display", "none", "important");
+                  el.style.setProperty("pointer-events", "none", "important");
+                  if (el.hasAttribute("open")) el.removeAttribute("open");
+                }
+              }
+              if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+            }
+          };
+          walk(document, 0);
+          if (document.documentElement) {
+            document.documentElement.style.overflow = "auto";
+            document.documentElement.style.position = "static";
+          }
+          if (document.body) {
+            document.body.style.overflow = "auto";
+            document.body.style.position = "static";
+            document.body.classList.remove("scroll-disabled", "overflow-hidden");
+          }
+        } catch (e) {}
+      };
+      const startRedditGuard = () => {
+        unblockReddit();
+        setTimeout(unblockReddit, 500);
+        setTimeout(unblockReddit, 1500);
+        setTimeout(unblockReddit, 3200);
+        if (document.body) {
+          const mo = new MutationObserver(() => unblockReddit());
+          mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["open", "style", "class"] });
+        }
+      };
+      if (document.readyState === "loading") {
+        window.addEventListener("DOMContentLoaded", startRedditGuard, { once: true });
+      } else {
+        startRedditGuard();
+      }
+    }
   }
 })();

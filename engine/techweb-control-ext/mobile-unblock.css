@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Tech-Web Mobile App-Nag Unblocker (Reddit & Play Store interstitial overlays) */
+
+xpromo-app-selector,
+xpromo-bottom-sheet,
+xpromo-nsfw-blocking-modal-desktop,
+xpromo-nsfw-blocking-container,
+shreddit-async-loader[bundlename*="xpromo"],
+shreddit-async-loader[bundlename*="app_selector"],
+shreddit-async-loader[bundlename*="blocking_modal"],
+.XPromoPopup,
+.XPromoBlockingModal,
+.XPromoBottomBar,
+a[href*="play.google.com/store/apps/details?id=com.reddit"] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+html, body {
+  overflow: auto !important;
+  position: static !important;
+}

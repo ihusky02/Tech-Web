@@ -299,6 +299,13 @@ ApplicationWindow {
         })
     }
 
+    Timer {
+        id: closeSettingsAfterLaunchTimer
+        interval: 350
+        repeat: false
+        onTriggered: Qt.quit()
+    }
+
     function launchBrowserOrApp(url, webappId, title, ua) {
         if (!engineInstalled) {
             toastMessage(tr("engine_required_toast"))
@@ -308,6 +315,9 @@ ApplicationWindow {
         callBackend("launch_url", [url || "https://duckduckgo.com", webappId || "", title || "Tech-Web", ua || ""], function(res) {
             if (res && !res.ok) {
                 toastMessage(res.error || "Launch failed")
+            } else {
+                // Single-window browser model: close Silica Settings Hub once the browser window is raised
+                closeSettingsAfterLaunchTimer.restart()
             }
         })
     }
