@@ -1787,8 +1787,12 @@ WaylandCompositor {
                     var scaledW = c.width * inv
                     var scaledH = c.height * inv
                     var hasContent = !c.surface || c.surface.hasContent
-                    // Ignore full-viewport subsurfaces and Chromium's non-interactive fullscreen-exit toast
+                    // Ignore full-viewport subsurfaces and hide Chromium's desktop fullscreen-exit toast ("Press Esc")
                     var isToast = scaledW > surfaceContainer.width && scaledH <= 80
+                    if (isToast) {
+                        c.visible = false
+                        continue
+                    }
                     var isFloatingBubble = c.visible && hasContent && !isToast
                         && scaledW > 20 && scaledH > 60
                         && (scaledW < surfaceContainer.width * 0.95 || scaledH < surfaceContainer.height * 0.95)

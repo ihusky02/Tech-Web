@@ -2248,7 +2248,7 @@ def _apply_permissions_to_profile(perms: Dict[str, int], clear_exceptions: bool 
             if isinstance(cs, dict):
                 exc = cs.get("exceptions")
                 if isinstance(exc, dict):
-                    for k in DEFAULT_SITE_PERMISSIONS.keys():
+                    for k in list(DEFAULT_SITE_PERMISSIONS.keys()) + ["geolocation_with_options", "permission_autoblocking_data"]:
                         exc[k] = {}
         tmp = pref_path.with_suffix(".perm.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
