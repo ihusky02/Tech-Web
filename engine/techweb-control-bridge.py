@@ -355,100 +355,6 @@ class RendererPowerManager:
             return {"ok": True, "resumedCount": resumed}
 
 
-def get_waydroid_power_status() -> Dict[str, Any]:
-    """Inspect Waydroid container status (RUNNING / FROZEN / STOPPED / NOT_INSTALLED)."""
-    has_wd = os.path.exists("/usr/bin/waydroid") or os.path.exists("/usr/local/bin/waydroid")
-    if not has_wd:
-        return {"ok": True, "installed": False, "state": "NOT_INSTALLED", "procs": 0, "pssMb": 0.0}
-    state = "STOPPED"
-    try:
-        res = subprocess.run(
-            ["waydroid", "status"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            check=False,
-        )
-        out = res.stdout.decode("utf-8", errors="replace")
-        m = re.search(r"Container:\s*(\S+)", out)
-        if m:
-            state = m.group(1).strip().upper()
-    except Exception:
-        pass
-    # Also detect frozen cgroup directly if available
-    for fz in (
-        "/sys/fs/cgroup/freezer/lxc.payload.waydroid/freezer.state",
-        "/sys/fs/cgroup/lxc.payload.waydroid/cgroup.freeze",
-    ):
-        try:
-            if os.path.isfile(fz):
-                val = open(fz, "r", encoding="utf-8").read().strip().upper()
-                if val in ("FROZEN", "FREEZING", "1"):
-                    state = "FROZEN"
-                    break
-        except OSError:
-            pass
-    return {"ok": True, "installed": True, "state": state}
-
-
-def run_waydroid_power_action(action: str) -> Dict[str, Any]:
-    """Freeze, Unfreeze, Stop, or Start Waydroid via unprivileged D-Bus id.waydro.Container."""
-    act = str(action or "").strip().lower()
-    if act not in ("freeze", "unfreeze", "stop", "start"):
-        return {"ok": False, "error": "invalid_action"}
-    method_map = {
-        "freeze": "Freeze",
-        "unfreeze": "Unfreeze",
-        "stop": "Stop",
-        "start": "Start",
-    }
-    try:
-        if act == "stop":
-            subprocess.run(["waydroid", "session", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
-            args = [
-                "dbus-send", "--system", "--type=method_call", "--print-reply",
-                "--dest=id.waydro.Container", "/ContainerManager",
-                "id.waydro.ContainerManager.Stop", "boolean:true",
-            ]
-        elif act == "start":
-            subprocess.Popen(
-                ["waydroid", "session", "start"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            time.sleep(1.0)
-            st = get_waydroid_power_status()
-            return {"ok": True, "action": act, "status": st}
-        else:
-            args = [
-                "dbus-send", "--system", "--type=method_call", "--print-reply",
-                "--dest=id.waydro.Container", "/ContainerManager",
-                f"id.waydro.ContainerManager.{method_map[act]}",
-            ]
-        res = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
-        if res.returncode != 0 and act == "stop":
-            # Fallback Stop signature without boolean arg on some Waydroid builds
-            res = subprocess.run(
-                [
-                    "dbus-send", "--system", "--type=method_call", "--print-reply",
-                    "--dest=id.waydro.Container", "/ContainerManager",
-                    "id.waydro.ContainerManager.Stop",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=10,
-                check=False,
-            )
-        st = get_waydroid_power_status()
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip() or "D-Bus call failed"
-            return {"ok": False, "error": err, "status": st}
-        return {"ok": True, "action": act, "status": st}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc), "status": get_waydroid_power_status()}
-
-
 def make_handler(ctrl: ControlState, power: RendererPowerManager):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -511,8 +417,6 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager):
                     except Exception:
                         bms = []
                 self._send_json({"ok": True, "bookmarks": bms})
-            elif path == "/waydroid/status":
-                self._send_json(get_waydroid_power_status())
             else:
                 self._send_json({"ok": False, "error": "Not found"}, 404)
 
@@ -569,8 +473,6 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager):
                 self._send_json(power.sleep_renderers())
             elif path == "/power/wake":
                 self._send_json(power.wake_renderers())
-            elif path == "/waydroid/action":
-                self._send_json(run_waydroid_power_action(str(body.get("action") or "")))
             elif path == "/open-settings":
                 try:
                     env = dict(os.environ)
