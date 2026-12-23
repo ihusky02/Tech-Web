@@ -31,6 +31,7 @@ WaylandCompositor {
 
     property var activeToplevel: null
     property var activeShellItem: null
+    property int openPopupCount: 0
     property bool addressSheetOpen: false
     property bool webInputOpen: false
     property bool drawerOpen: false
@@ -1751,25 +1752,33 @@ WaylandCompositor {
 
         ShellSurfaceItem {
             id: shellItem
+            property bool hasBubbleSubsurface: false
             anchors.fill: parent
             smooth: true
             sizeFollowsSurface: false
             inputEventsEnabled: true
-            touchEventsEnabled: true
+            // CRITICAL: When an XdgPopup or wl_subsurface bubble (e.g. Location/Camera/Mic
+            // permission prompt) is open, disable raw touch on shellItem so Qt Quick synthesizes
+            // exact wl_pointer clicks for the topmost popup/bubble instead of letting shellItem
+            // steal raw touch events underneath it.
+            touchEventsEnabled: compositor.openPopupCount === 0 && !hasBubbleSubsurface
             focusOnClick: true
             autoCreatePopupItems: false
 
             onSurfaceDestroyed: {
                 destroy()
-                if (surfaceContainer.children.length <= 1) {
+                if (surfaceContainer && surfaceContainer.children.length <= 1) {
                     Qt.quit()
                 }
             }
 
             // Prevent wl_subsurface children from double-scaling inside surfaceContainer (scale: uiScale)
+            // and make floating Chromium Views bubbles (WaylandBubble: Location/Camera/Mic prompts)
+            // clickable via synthesized wl_pointer events.
             function fixSubsurfaces() {
                 if (!compositor || !surfaceContainer) return
                 var inv = 1.0 / Math.max(1, compositor.renderScale)
+                var bubbleFound = false
                 for (var i = 0; i < children.length; i++) {
                     var c = children[i]
                     if (!c) continue
@@ -1777,11 +1786,40 @@ WaylandCompositor {
                     c.scale = inv
                     var scaledW = c.width * inv
                     var scaledH = c.height * inv
+                    var hasContent = !c.surface || c.surface.hasContent
+                    // Ignore full-viewport subsurfaces and Chromium's non-interactive fullscreen-exit toast
+                    var isToast = scaledW > surfaceContainer.width && scaledH <= 80
+                    var isFloatingBubble = c.visible && hasContent && !isToast
+                        && scaledW > 20 && scaledH > 60
+                        && (scaledW < surfaceContainer.width * 0.95 || scaledH < surfaceContainer.height * 0.95)
+                    if (isFloatingBubble) {
+                        if (c.x < 4) {
+                            c.x = Math.max(4, Math.round((surfaceContainer.width - scaledW) / 2))
+                        }
+                        if (c.y < 8) {
+                            c.y = 8
+                        }
+                    }
                     if (scaledW > 0 && c.x + scaledW > surfaceContainer.width) {
                         c.x = Math.max(0, surfaceContainer.width - scaledW)
                     }
                     if (scaledH > 0 && c.y + scaledH > surfaceContainer.height) {
                         c.y = Math.max(0, surfaceContainer.height - scaledH)
+                    }
+                    if (isFloatingBubble) {
+                        bubbleFound = true
+                        c.inputEventsEnabled = true
+                        c.touchEventsEnabled = false
+                        c.focusOnClick = true
+                        c.z = 50
+                        if (!c._techwebBubbleFocused) {
+                            c._techwebBubbleFocused = true
+                            if (typeof c.raise === "function") c.raise()
+                            c.forceActiveFocus()
+                            if (typeof c.takeFocus === "function") c.takeFocus()
+                        }
+                    } else {
+                        c._techwebBubbleFocused = false
                     }
                     if (!c._techwebFixed) {
                         c._techwebFixed = true
@@ -1789,6 +1827,21 @@ WaylandCompositor {
                         c.widthChanged.connect(fixSubsurfaces)
                         c.yChanged.connect(fixSubsurfaces)
                         c.heightChanged.connect(fixSubsurfaces)
+                        c.visibleChanged.connect(fixSubsurfaces)
+                        if (c.surface && c.surface.hasContentChanged) {
+                            c.surface.hasContentChanged.connect(fixSubsurfaces)
+                        }
+                        if (c.surfaceDestroyed) {
+                            c.surfaceDestroyed.connect(function() {
+                                Qt.callLater(fixSubsurfaces)
+                            })
+                        }
+                    }
+                }
+                if (hasBubbleSubsurface !== bubbleFound) {
+                    hasBubbleSubsurface = bubbleFound
+                    if (!bubbleFound && compositor && compositor.activeShellItem) {
+                        compositor.activeShellItem.forceActiveFocus()
                     }
                 }
             }
@@ -1817,18 +1870,28 @@ WaylandCompositor {
             }
             sizeFollowsSurface: false
             inputEventsEnabled: true
-            // CRITICAL: Chromium Views XdgPopup dialogs (Location/Camera/Mic permission bubbles)
-            // expect wl_pointer clicks rather than raw wl_touch; disabling raw touch forwarding
-            // here lets Qt synthesize exact wl_pointer enter/move/press/release clicks on tap!
+            // CRITICAL: Chromium Views XdgPopup dialogs expect wl_pointer clicks rather than raw
+            // wl_touch; disabling touch on shellItem while openPopupCount > 0 ensures Qt Quick
+            // synthesizes exact wl_pointer enter/move/press/release clicks on tap.
             touchEventsEnabled: false
             focusOnClick: true
             autoCreatePopupItems: false
 
+            Component.onCompleted: {
+                if (compositor) compositor.openPopupCount = compositor.openPopupCount + 1
+            }
+
+            Component.onDestruction: {
+                if (compositor) {
+                    compositor.openPopupCount = Math.max(0, compositor.openPopupCount - 1)
+                    if (compositor.openPopupCount === 0 && compositor.activeShellItem) {
+                        compositor.activeShellItem.forceActiveFocus()
+                    }
+                }
+            }
+
             onSurfaceDestroyed: {
                 destroy()
-                if (compositor.activeShellItem) {
-                    compositor.activeShellItem.forceActiveFocus()
-                }
             }
         }
     }
