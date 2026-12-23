@@ -63,6 +63,10 @@ Page {
                 onClicked: pageStack.push(appWindow.pageUrl("pages/UpdatePage.qml"))
             }
             MenuItem {
+                text: appWindow.tr("power_menu")
+                onClicked: pageStack.push(appWindow.pageUrl("pages/PowerPage.qml"))
+            }
+            MenuItem {
                 text: appWindow.tr("perm_menu")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/PermissionsPage.qml"))
             }

@@ -43,6 +43,9 @@ WaylandCompositor {
     property string pendingOtpCode: ""
     property string pendingOtpSender: ""
     property string gesturePreview: ""
+    property bool waydroidInstalled: false
+    property string waydroidState: "UNKNOWN"
+    property bool waydroidBusy: false
 
     function displayHost(u) {
         if (!u) return currentTitle || "Tech-Web"
@@ -187,6 +190,60 @@ WaylandCompositor {
         var w = Math.max(320, Math.round(hostWin.width / s))
         var h = Math.max(240, Math.round(hostWin.viewportHeight / s))
         activeToplevel.sendFullscreen(Qt.size(w, h))
+    }
+
+    function refreshWaydroidStatus() {
+        bridgeRequest("GET", "/waydroid/status", null, function(res) {
+            if (res && res.ok) {
+                compositor.waydroidInstalled = !!res.installed
+                compositor.waydroidState = String(res.state || "STOPPED")
+            }
+        })
+    }
+
+    function toggleWaydroidFreeze() {
+        if (waydroidBusy || !waydroidInstalled) return
+        waydroidBusy = true
+        var act = (waydroidState === "FROZEN") ? "unfreeze" : (waydroidState === "RUNNING" ? "freeze" : "start")
+        bridgeRequest("POST", "/waydroid/action", { "action": act }, function(res) {
+            compositor.waydroidBusy = false
+            if (res && res.status && res.status.state) {
+                compositor.waydroidState = String(res.status.state)
+            } else {
+                compositor.refreshWaydroidStatus()
+            }
+        })
+    }
+
+    Timer {
+        id: bgPowerSleepTimer
+        interval: 12000
+        repeat: false
+        onTriggered: {
+            if (!Qt.application.active) {
+                compositor.bridgeRequest("POST", "/power/sleep", {}, null)
+            }
+        }
+    }
+
+    Connections {
+        target: Qt.application
+        onActiveChanged: {
+            if (Qt.application.active) {
+                bgPowerSleepTimer.stop()
+                compositor.bridgeRequest("POST", "/power/wake", {}, null)
+            } else {
+                bgPowerSleepTimer.restart()
+            }
+        }
+    }
+
+    onDrawerOpenChanged: {
+        if (drawerOpen) refreshWaydroidStatus()
+    }
+
+    Component.onDestruction: {
+        bridgeRequest("POST", "/power/wake", {}, null)
     }
 
     Timer {
@@ -461,7 +518,74 @@ WaylandCompositor {
                                 }
                                 MouseArea {
                                     anchors.fill: parent
-                                    onClicked: Qt.quit()
+                                    onClicked: {
+                                        compositor.bridgeRequest("POST", "/power/wake", {}, null)
+                                        Qt.quit()
+                                    }
+                                }
+                            }
+                        }
+
+                        // Quick 1-Tap Waydroid Power Saver Pill (shown only if Waydroid is installed)
+                        Rectangle {
+                            visible: compositor.waydroidInstalled
+                            width: parent.width
+                            height: 44 * hostWin.s
+                            radius: 12 * hostWin.s
+                            color: compositor.waydroidState === "FROZEN"
+                                   ? "#132d33"
+                                   : (compositor.waydroidState === "STOPPED" ? "#142136" : "#261d14")
+                            border.color: compositor.waydroidState === "FROZEN"
+                                          ? "#1de9b6"
+                                          : (compositor.waydroidState === "STOPPED" ? "#3b567d" : "#ff9f43")
+                            border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12 * hostWin.s
+                                anchors.rightMargin: 12 * hostWin.s
+                                spacing: 8 * hostWin.s
+
+                                Text {
+                                    width: parent.width - 102 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: compositor.waydroidState === "FROZEN"
+                                          ? "❄ Waydroid: Zamrożony (0% CPU)"
+                                          : (compositor.waydroidState === "STOPPED"
+                                             ? "⏹ Waydroid: Zatrzymany"
+                                             : "⚡ Waydroid: Aktywny (zużywa baterię)")
+                                    color: compositor.waydroidState === "FROZEN"
+                                           ? "#1de9b6"
+                                           : (compositor.waydroidState === "STOPPED" ? "#9cb4d6" : "#ffbe76")
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+
+                                Rectangle {
+                                    width: 92 * hostWin.s
+                                    height: 30 * hostWin.s
+                                    radius: 15 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: compositor.waydroidState === "RUNNING" ? "#ff9f43" : "#1de9b6"
+                                    opacity: compositor.waydroidBusy ? 0.5 : 1.0
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: compositor.waydroidBusy
+                                              ? "..."
+                                              : (compositor.waydroidState === "FROZEN"
+                                                 ? "Odmroź"
+                                                 : (compositor.waydroidState === "RUNNING" ? "Zamroź" : "Uruchom"))
+                                        color: "#07101c"
+                                        font.pixelSize: 12 * hostWin.s
+                                        font.bold: true
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: compositor.toggleWaydroidFreeze()
+                                    }
                                 }
                             }
                         }

@@ -2309,3 +2309,116 @@ def clear_site_permission_overrides() -> Dict[str, Any]:
     cur = get_site_permissions()["permissions"]
     _apply_permissions_to_profile(cur, clear_exceptions=True)
     return {"ok": True, "permissions": cur}
+
+
+# ============================================================================
+# 9. Power Management & Waydroid Freeze / Stop Control (via unprivileged D-Bus)
+# ============================================================================
+
+def get_waydroid_power_info() -> Dict[str, Any]:
+    has_wd = os.path.exists("/usr/bin/waydroid") or os.path.exists("/usr/local/bin/waydroid")
+    if not has_wd:
+        return {"ok": True, "installed": False, "state": "NOT_INSTALLED", "procs": 0, "pssMb": 0.0}
+
+    state = "STOPPED"
+    try:
+        res = subprocess.run(
+            ["waydroid", "status"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        out = res.stdout.decode("utf-8", errors="replace")
+        m = re.search(r"Container:\s*(\S+)", out)
+        if m:
+            state = m.group(1).strip().upper()
+    except Exception:
+        pass
+
+    for fz in (
+        "/sys/fs/cgroup/freezer/lxc.payload.waydroid/freezer.state",
+        "/sys/fs/cgroup/lxc.payload.waydroid/cgroup.freeze",
+    ):
+        try:
+            if os.path.isfile(fz):
+                val = open(fz, "r", encoding="utf-8").read().strip().upper()
+                if val in ("FROZEN", "FREEZING", "1"):
+                    state = "FROZEN"
+                    break
+        except OSError:
+            pass
+
+    procs = 0
+    pss_kb = 0
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            cg = open(f"/proc/{entry}/cgroup", "r", encoding="utf-8", errors="ignore").read()
+            if "lxc.payload.waydroid" not in cg:
+                continue
+            procs += 1
+            for line in open(f"/proc/{entry}/smaps_rollup", "r", encoding="utf-8", errors="ignore"):
+                if line.startswith("Pss:"):
+                    pss_kb += int(line.split()[1])
+                    break
+        except OSError:
+            continue
+
+    return {
+        "ok": True,
+        "installed": True,
+        "state": state,
+        "procs": procs,
+        "pssMb": round(pss_kb / 1024.0, 1),
+    }
+
+
+def control_waydroid_power(action: str) -> Dict[str, Any]:
+    act = str(action or "").strip().lower()
+    if act not in ("freeze", "unfreeze", "stop", "start"):
+        return {"ok": False, "error": "Invalid action"}
+    method_map = {"freeze": "Freeze", "unfreeze": "Unfreeze", "stop": "Stop", "start": "Start"}
+    try:
+        if act == "stop":
+            subprocess.run(["waydroid", "session", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+            args = [
+                "dbus-send", "--system", "--type=method_call", "--print-reply",
+                "--dest=id.waydro.Container", "/ContainerManager",
+                "id.waydro.ContainerManager.Stop", "boolean:true",
+            ]
+        elif act == "start":
+            subprocess.Popen(
+                ["waydroid", "session", "start"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            time.sleep(1.2)
+            return {"ok": True, "action": act, "info": get_waydroid_power_info()}
+        else:
+            args = [
+                "dbus-send", "--system", "--type=method_call", "--print-reply",
+                "--dest=id.waydro.Container", "/ContainerManager",
+                f"id.waydro.ContainerManager.{method_map[act]}",
+            ]
+        res = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
+        if res.returncode != 0 and act == "stop":
+            res = subprocess.run(
+                [
+                    "dbus-send", "--system", "--type=method_call", "--print-reply",
+                    "--dest=id.waydro.Container", "/ContainerManager",
+                    "id.waydro.ContainerManager.Stop",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=False,
+            )
+        info = get_waydroid_power_info()
+        if res.returncode != 0:
+            return {"ok": False, "error": res.stderr.decode("utf-8", errors="replace").strip() or "D-Bus error", "info": info}
+        return {"ok": True, "action": act, "info": info}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "info": get_waydroid_power_info()}

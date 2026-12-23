@@ -373,7 +373,7 @@ run_chromium_once() {
         "--ozone-platform=wayland" \
         "--lang=${RESOLVED_BCP47}" \
         "--accept-lang=${RESOLVED_ACCEPT_LANGS}" \
-        "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService" \
+        "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService,IntensiveWakeUpThrottling" \
         "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,OnDeviceModel,SitePerProcess,IsolateOrigins" \
         "--process-per-site" \
         "--disable-background-networking" \
@@ -392,7 +392,6 @@ run_chromium_once() {
         "--disable-session-crashed-bubble" \
         "--hide-crash-restore-bubble" \
         "--disable-notifications" \
-        "--disable-background-media-suspend" \
         "--autoplay-policy=no-user-gesture-required" \
         "--renderer-process-limit=${RENDERER_LIMIT}" \
         "--js-flags=--max-old-space-size=${JS_HEAP_MB}" \
