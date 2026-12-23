@@ -35,8 +35,18 @@
   { "id": 34, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||moatads.com^", "domainType": "thirdParty" } },
   { "id": 35, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adroll.com^", "domainType": "thirdParty" } },
   { "id": 36, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||yieldlove-ad-serving.net^", "domainType": "thirdParty" } },
-  { "id": 37, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||csr.onet.pl^", "domainType": "thirdParty" } },
-  { "id": 38, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||events.ocdn.eu^", "domainType": "thirdParty" } },
-  { "id": 39, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||ad.onet.pl^", "domainType": "thirdParty" } },
-  { "id": 40, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||ads.wp.pl^", "domainType": "thirdParty" } }
+  { "id": 37, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||csr.onet.pl^" } },
+  { "id": 38, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||events.ocdn.eu^" } },
+  { "id": 39, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||ad.onet.pl^" } },
+  { "id": 40, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||ads.wp.pl^" } },
+  { "id": 41, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||ad.interia.pl^" } },
+  { "id": 42, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||em.interia.pl^" } },
+  { "id": 43, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||reklama.interia.pl^" } },
+  { "id": 44, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adocean.pl^", "domainType": "thirdParty" } },
+  { "id": 45, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adkontekst.pl^", "domainType": "thirdParty" } },
+  { "id": 46, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||optad360.io^", "domainType": "thirdParty" } },
+  { "id": 47, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||gde.pl^", "domainType": "thirdParty" } },
+  { "id": 48, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adserver.pl^", "domainType": "thirdParty" } },
+  { "id": 49, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||indexww.com^", "domainType": "thirdParty" } },
+  { "id": 50, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||33across.com^", "domainType": "thirdParty" } }
 ]

@@ -444,4 +444,153 @@
       }
     }
   }
+
+  // Reliable Ad Close ("✕" / "Zamknij") handler across both top-level DOM and cross-origin ad iframes.
+  // Ensures tapping an ad's close button genuinely closes the ad container instead of failing or
+  // hijacking the tap into an advertiser redirect, without affecting regular site dialogs.
+  (() => {
+    const CLOSE_TEXT_RE = /^(x|×|✕|✖|╳|✕\s*zamknij|zamknij(\s+reklam[eę])?|close(\s+ad)?|skip(\s+ad)?|pomi[nń](\s+reklam[eę])?|ukryj)$/i;
+    const CLOSE_ATTR_RE = /(close|dismiss|zamknij|pomin|skip|hide[-_]?ad|ad[-_]?close|btn[-_]?close|ic[-_]?close)/i;
+    const AD_BOX_RE = /(^|[-_\s])(ad|ads|adv|advert|advertising|reklam[a-z]*|banner|billboard|interstitial|vignette|sticky[-_]?ad|outstream|adslot|adbox|adwrap|adcontainer|adunit|adsbygoogle|dfp|gpt[-_]?ad|onet[-_]?ad|inpl[-_]?ad|int[-_]?ad|wp[-_]?ad|promo[-_]?box|autopromocja|sponsored|taboola|outbrain|criteo|mgid|teads|optad)([-_\s]|$)/i;
+    const AD_LABEL_RE = /\b(reklama|autopromocja|materiał promocyjny|material promocyjny|sponsored|advertisement)\b/i;
+
+    function getElMeta(el) {
+      if (!el || el.nodeType !== 1) return "";
+      const cls = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
+      return [
+        el.id || "",
+        cls,
+        el.getAttribute("aria-label") || "",
+        el.getAttribute("title") || "",
+        el.getAttribute("data-testid") || "",
+        el.getAttribute("data-ad") || "",
+        el.getAttribute("data-slot") || "",
+        el.getAttribute("name") || ""
+      ].join(" ");
+    }
+
+    function findCloseTrigger(startEl) {
+      let el = startEl;
+      for (let i = 0; i < 4 && el && el.nodeType === 1; i++) {
+        const tag = (el.tagName || "").toUpperCase();
+        if (tag === "HTML" || tag === "BODY") break;
+        const txt = (el.textContent || "").trim();
+        const meta = getElMeta(el);
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        const smallEnough = !rect || (rect.width <= 160 && rect.height <= 90);
+        if (smallEnough && ((txt.length > 0 && txt.length <= 22 && CLOSE_TEXT_RE.test(txt)) || CLOSE_ATTR_RE.test(meta))) {
+          return el;
+        }
+        el = el.parentElement;
+      }
+      return null;
+    }
+
+    function isLikelyAdBox(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || "").toUpperCase();
+      if (tag === "HTML" || tag === "BODY" || tag === "MAIN" || tag === "ARTICLE" || tag === "HEADER" || tag === "NAV") {
+        return false;
+      }
+      const meta = getElMeta(el);
+      if (AD_BOX_RE.test(meta)) return true;
+      if (tag === "INS" && /adsbygoogle/i.test(meta)) return true;
+      try {
+        const cs = window.getComputedStyle(el);
+        const isFloating = cs.position === "fixed" || cs.position === "sticky" || (cs.position === "absolute" && parseInt(cs.zIndex || "0", 10) >= 50);
+        if (isFloating) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width >= 180 && rect.height >= 40) {
+            const snippet = (el.innerText || "").slice(0, 400);
+            if (AD_LABEL_RE.test(snippet)) return true;
+            if (el.querySelector && el.querySelector("iframe, ins.adsbygoogle")) {
+              // Avoid false positives on main app wrappers
+              if (rect.height <= window.innerHeight * 0.96) return true;
+            }
+          }
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    function findEnclosingAdBox(triggerEl) {
+      let cur = triggerEl ? triggerEl.parentElement : null;
+      let best = null;
+      for (let depth = 0; depth < 9 && cur && cur.nodeType === 1; depth++) {
+        const tag = (cur.tagName || "").toUpperCase();
+        if (tag === "HTML" || tag === "BODY") break;
+        if (isLikelyAdBox(cur)) {
+          best = cur;
+        }
+        cur = cur.parentElement;
+      }
+      return best;
+    }
+
+    function collapseAdElement(box) {
+      if (!box || !box.style) return;
+      box.style.setProperty("display", "none", "important");
+      box.style.setProperty("visibility", "hidden", "important");
+      box.style.setProperty("height", "0px", "important");
+      box.style.setProperty("min-height", "0px", "important");
+      box.style.setProperty("max-height", "0px", "important");
+      box.style.setProperty("pointer-events", "none", "important");
+      try {
+        if (document.documentElement) document.documentElement.style.overflow = "auto";
+        if (document.body) {
+          document.body.style.overflow = "auto";
+          document.body.style.position = "static";
+        }
+      } catch (e) {}
+    }
+
+    // Top-level listener: collapse any ad iframe whose internal "✕" button was tapped
+    if (window === window.top) {
+      window.addEventListener("message", (ev) => {
+        if (!ev || !ev.data || ev.data.__techwebCloseAdFrame !== true) return;
+        const frames = document.querySelectorAll("iframe");
+        for (let i = 0; i < frames.length; i++) {
+          if (frames[i].contentWindow === ev.source) {
+            const box = findEnclosingAdBox(frames[i]) || frames[i];
+            collapseAdElement(box);
+            break;
+          }
+        }
+      });
+    }
+
+    function handleAdCloseEvent(e) {
+      const target = e.target;
+      const trigger = findCloseTrigger(target);
+      if (!trigger) return;
+
+      if (window !== window.top) {
+        // Inside an iframe: if it looks like an ad frame, collapse locally AND ask top window to collapse the iframe
+        const locMeta = (location.hostname + " " + location.pathname + " " + (document.title || "")).toLowerCase();
+        const inAdFrame = AD_BOX_RE.test(locMeta) || AD_LABEL_RE.test((document.body && document.body.innerText || "").slice(0, 300)) || (window.innerHeight < 750 && !!findEnclosingAdBox(trigger));
+        if (inAdFrame) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          try { window.top.postMessage({ __techwebCloseAdFrame: true }, "*"); } catch (err) {}
+          const localBox = findEnclosingAdBox(trigger);
+          if (localBox) collapseAdElement(localBox);
+        }
+        return;
+      }
+
+      const adBox = findEnclosingAdBox(trigger);
+      if (!adBox) return;
+
+      // Prevent fake "✕" links from redirecting into advertiser pages
+      const wrappingLink = trigger.closest ? trigger.closest("a[href]") : null;
+      if (wrappingLink) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      collapseAdElement(adBox);
+    }
+
+    document.addEventListener("click", handleAdCloseEvent, true);
+    document.addEventListener("touchend", handleAdCloseEvent, { capture: true, passive: false });
+  })();
 })();
