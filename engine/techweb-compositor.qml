@@ -635,83 +635,60 @@ WaylandCompositor {
                         }
                     }
 
-                    // Large thumb-friendly URL / search field + Go button
-                    Row {
+                    // Full-width thumb-friendly URL / search field (submitted via keyboard Enter key)
+                    Rectangle {
                         width: parent.width
-                        spacing: 8 * hostWin.s
+                        height: 48 * hostWin.s
+                        radius: 24 * hostWin.s
+                        color: "#172640"
+                        border.color: "#00e5ff"
+                        border.width: Math.max(2, Math.round(hostWin.s * 0.7))
 
-                        Rectangle {
-                            width: parent.width - 74 * hostWin.s
-                            height: 48 * hostWin.s
-                            radius: 24 * hostWin.s
-                            color: "#172640"
-                            border.color: "#00e5ff"
-                            border.width: Math.max(2, Math.round(hostWin.s * 0.7))
+                        TextInput {
+                            id: urlInput
+                            anchors.fill: parent
+                            anchors.leftMargin: 16 * hostWin.s
+                            anchors.rightMargin: 42 * hostWin.s
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: "#ffffff"
+                            selectionColor: "#00a6cc"
+                            font.pixelSize: 15 * hostWin.s
+                            inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhUrlCharactersOnly
+                            clip: true
+                            onAccepted: compositor.navigateTo(text)
+                        }
 
-                            TextInput {
-                                id: urlInput
-                                anchors.fill: parent
-                                anchors.leftMargin: 16 * hostWin.s
-                                anchors.rightMargin: 38 * hostWin.s
-                                verticalAlignment: TextInput.AlignVCenter
-                                color: "#ffffff"
-                                selectionColor: "#00a6cc"
-                                font.pixelSize: 15 * hostWin.s
-                                inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhUrlCharactersOnly
-                                clip: true
-                                onAccepted: compositor.navigateTo(text)
-                            }
-
-                            Text {
-                                anchors.left: parent.left
-                                anchors.leftMargin: 16 * hostWin.s
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "Wpisz adres lub szukaj..."
-                                color: "#6f8ab0"
-                                font.pixelSize: 14 * hostWin.s
-                                visible: urlInput.text.length === 0
-                            }
-
-                            Rectangle {
-                                visible: urlInput.text.length > 0
-                                anchors.right: parent.right
-                                anchors.rightMargin: 8 * hostWin.s
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: 28 * hostWin.s
-                                height: 28 * hostWin.s
-                                radius: 14 * hostWin.s
-                                color: "#273d63"
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "✕"
-                                    color: "#dceaff"
-                                    font.pixelSize: 12 * hostWin.s
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        urlInput.text = ""
-                                        urlInput.forceActiveFocus()
-                                    }
-                                }
-                            }
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 16 * hostWin.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Wpisz adres lub szukaj..."
+                            color: "#6f8ab0"
+                            font.pixelSize: 14 * hostWin.s
+                            visible: urlInput.text.length === 0
                         }
 
                         Rectangle {
-                            width: 66 * hostWin.s
-                            height: 48 * hostWin.s
-                            radius: 24 * hostWin.s
-                            color: "#00c8e8"
+                            visible: urlInput.text.length > 0
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8 * hostWin.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 28 * hostWin.s
+                            height: 28 * hostWin.s
+                            radius: 14 * hostWin.s
+                            color: "#273d63"
                             Text {
                                 anchors.centerIn: parent
-                                text: "Idź →"
-                                color: "#06111f"
-                                font.pixelSize: 14 * hostWin.s
-                                font.bold: true
+                                text: "✕"
+                                color: "#dceaff"
+                                font.pixelSize: 12 * hostWin.s
                             }
                             MouseArea {
                                 anchors.fill: parent
-                                onClicked: compositor.navigateTo(urlInput.text)
+                                onClicked: {
+                                    urlInput.text = ""
+                                    urlInput.forceActiveFocus()
+                                }
                             }
                         }
                     }
@@ -1552,37 +1529,115 @@ WaylandCompositor {
                         }
 
                         Rectangle {
+                            id: tldKey
                             width: 48 * hostWin.s
                             height: parent.height
                             radius: 8 * hostWin.s
                             color: tldMa.pressed ? "#00c8e8" : "#1b2e4d"
+
                             Text {
                                 anchors.centerIn: parent
                                 text: compositor.addressSheetOpen ? ".pl" : "@"
-                                color: "#00e5ff"
+                                color: tldMa.pressed ? "#06111f" : "#00e5ff"
                                 font.pixelSize: 14 * hostWin.s
                                 font.bold: true
                             }
+
+                            // Subtle corner dot hinting long-press TLD choices (.com, .eu, .org, .net)
+                            Rectangle {
+                                visible: compositor.addressSheetOpen
+                                anchors.top: parent.top
+                                anchors.right: parent.right
+                                anchors.margins: 4 * hostWin.s
+                                width: Math.max(3, Math.round(hostWin.s * 1.4))
+                                height: width
+                                radius: width / 2
+                                color: tldMa.pressed ? "#06111f" : "#67d7ff"
+                            }
+
+                            Timer {
+                                id: tldHoldTimer
+                                interval: 280
+                                repeat: false
+                                onTriggered: {
+                                    if (compositor.addressSheetOpen && tldMa.pressed) {
+                                        tldMa.longPressed = true
+                                        var pt = tldKey.mapToItem(touchKeyboard, tldKey.width / 2, 0)
+                                        touchKeyboard.accentChoices = [".com", ".eu", ".org", ".net"]
+                                        touchKeyboard.accentAnchorX = pt.x
+                                        touchKeyboard.accentAnchorY = Math.max(4 * hostWin.s, pt.y - 58 * hostWin.s)
+                                        touchKeyboard.accentPickerVisible = true
+                                    }
+                                }
+                            }
+
                             MouseArea {
                                 id: tldMa
                                 anchors.fill: parent
-                                onClicked: touchKeyboard.typeChar(compositor.addressSheetOpen ? ".pl" : "@")
+                                property bool longPressed: false
+                                onPressed: {
+                                    longPressed = false
+                                    touchKeyboard.accentPickerVisible = false
+                                    if (compositor.addressSheetOpen) tldHoldTimer.restart()
+                                }
+                                onReleased: {
+                                    tldHoldTimer.stop()
+                                    if (!longPressed) {
+                                        touchKeyboard.typeChar(compositor.addressSheetOpen ? ".pl" : "@")
+                                    }
+                                }
+                                onCanceled: tldHoldTimer.stop()
                             }
                         }
 
+                        // Graphical Enter keycap (↵) — submits URL/search or form Enter
                         Rectangle {
                             width: 58 * hostWin.s
                             height: parent.height
                             radius: 8 * hostWin.s
-                            color: "#00c8e8"
-                            Text {
+                            color: enterKeyMa.pressed ? "#3ae6ff" : "#00c8e8"
+
+                            Item {
                                 anchors.centerIn: parent
-                                text: compositor.addressSheetOpen ? "Idź" : "↵"
-                                color: "#06111f"
-                                font.pixelSize: 15 * hostWin.s
-                                font.bold: true
+                                width: 24 * hostWin.s
+                                height: 16 * hostWin.s
+
+                                // Right vertical stem of Enter arrow
+                                Rectangle {
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    width: Math.max(2, Math.round(hostWin.s * 2.2))
+                                    height: 11 * hostWin.s
+                                    radius: hostWin.s * 0.6
+                                    color: "#06111f"
+                                }
+
+                                // Horizontal shaft pointing left
+                                Rectangle {
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.topMargin: 9 * hostWin.s
+                                    width: 19 * hostWin.s
+                                    height: Math.max(2, Math.round(hostWin.s * 2.2))
+                                    radius: hostWin.s * 0.6
+                                    color: "#06111f"
+                                }
+
+                                // Crisp left arrowhead
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: -1 * hostWin.s
+                                    anchors.verticalCenter: parent.top
+                                    anchors.verticalCenterOffset: 10 * hostWin.s
+                                    text: "◀"
+                                    color: "#06111f"
+                                    font.pixelSize: 11 * hostWin.s
+                                    font.bold: true
+                                }
                             }
+
                             MouseArea {
+                                id: enterKeyMa
                                 anchors.fill: parent
                                 onClicked: touchKeyboard.doSubmit()
                             }
@@ -1632,15 +1687,16 @@ WaylandCompositor {
                         Repeater {
                             model: touchKeyboard.accentChoices
                             delegate: Rectangle {
-                                width: 46 * hostWin.s
+                                width: Math.max(46 * hostWin.s, accTxt.implicitWidth + 18 * hostWin.s)
                                 height: 42 * hostWin.s
                                 radius: 9 * hostWin.s
                                 color: accMa.pressed ? "#00c8e8" : "#1f3559"
                                 Text {
+                                    id: accTxt
                                     anchors.centerIn: parent
-                                    text: touchKeyboard.shiftOn ? modelData.toUpperCase() : modelData
+                                    text: (touchKeyboard.shiftOn && modelData.length === 1) ? modelData.toUpperCase() : modelData
                                     color: accMa.pressed ? "#06111f" : "#ffffff"
-                                    font.pixelSize: 20 * hostWin.s
+                                    font.pixelSize: (modelData.length > 1 ? 14 : 20) * hostWin.s
                                     font.bold: true
                                 }
                                 MouseArea {
