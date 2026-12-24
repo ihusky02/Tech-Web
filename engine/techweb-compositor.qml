@@ -187,9 +187,10 @@ WaylandCompositor {
         var s = Math.max(1, compositor.uiScale)
         var w = Math.max(320, Math.round(hostWin.width / s))
         var h = Math.max(240, Math.round(hostWin.viewportHeight / s))
-        // Use Maximized (not Fullscreen) with Chromium --app= so the viewport fills the screen
-        // edge-to-edge without triggering Chromium's "Press Esc to exit full screen" banner.
-        activeToplevel.sendMaximized(Qt.size(w, h))
+        // Fullscreen paired with Chromium --kiosk keeps single-tab and multi-tab views
+        // completely free of desktop tab strip, URL/bookmarks bars, min/max/close buttons,
+        // and Chromium's "Press Esc to exit full screen" bubble.
+        activeToplevel.sendFullscreen(Qt.size(w, h))
     }
 
     Component.onDestruction: {
@@ -1731,6 +1732,7 @@ WaylandCompositor {
 
         ShellSurfaceItem {
             id: shellItem
+            property var toplevelObj: null
             property bool hasBubbleSubsurface: false
             anchors.fill: parent
             smooth: true
@@ -1745,8 +1747,25 @@ WaylandCompositor {
             autoCreatePopupItems: false
 
             onSurfaceDestroyed: {
+                var surviving = null
+                if (surfaceContainer) {
+                    for (var i = surfaceContainer.children.length - 1; i >= 0; i--) {
+                        var ch = surfaceContainer.children[i]
+                        if (ch && ch !== shellItem) {
+                            surviving = ch
+                            break
+                        }
+                    }
+                }
                 destroy()
-                if (surfaceContainer && surfaceContainer.children.length <= 1) {
+                if (surviving) {
+                    compositor.activeShellItem = surviving
+                    compositor.activeToplevel = surviving.toplevelObj || null
+                    surviving.forceActiveFocus()
+                    compositor.syncToplevelSize()
+                } else {
+                    compositor.activeShellItem = null
+                    compositor.activeToplevel = null
                     Qt.quit()
                 }
             }
@@ -1766,10 +1785,13 @@ WaylandCompositor {
                     var scaledW = c.width * inv
                     var scaledH = c.height * inv
                     var hasContent = !c.surface || c.surface.hasContent
-                    // Ignore full-viewport subsurfaces and hide any desktop fullscreen-exit toast ("Press Esc")
-                    var isToast = scaledW >= 240 && scaledH > 0 && scaledH <= 80 && c.y <= 140
+                    // Hide any top fullscreen-exit toast ("Press Esc to exit fullscreen")
+                    // while keeping taller modal/permission bubbles (~280-360 DIPs tall) intact.
+                    var isToast = scaledW >= 180 && scaledH > 0 && scaledH <= 96 && c.y <= 160
                     if (isToast) {
                         c.visible = false
+                        c.opacity = 0
+                        c.inputEventsEnabled = false
                         continue
                     }
                     // Only treat real modal/permission dialogs (not tiny status bubbles/tooltips) as interactive bubbles
@@ -1890,7 +1912,8 @@ WaylandCompositor {
         onToplevelCreated: {
             compositor.activeToplevel = toplevel
             var item = chromeComponent.createObject(surfaceContainer, {
-                "shellSurface": xdgSurface
+                "shellSurface": xdgSurface,
+                "toplevelObj": toplevel
             })
             compositor.activeShellItem = item
             if (item) {

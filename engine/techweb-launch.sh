@@ -343,6 +343,27 @@ trap cleanup EXIT INT TERM
 
 # Start local loopback HTTP control bridge for touch bottom bar, tabs & keyboard input (no CDP!)
 if [ -f "${SCRIPT_DIR}/techweb-control-bridge.py" ]; then
+    # Clear any orphaned bridge still holding this profile's port after an abnormal shutdown
+    python3 - "$BRIDGE_PORT" << 'PY' 2>/dev/null || true
+import os, signal, sys
+port = sys.argv[1]
+me = os.getpid()
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid == me:
+        continue
+    try:
+        args = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "ignore").split("\0")
+    except Exception:
+        continue
+    if any("techweb-control-bridge.py" in a for a in args) and port in args:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+PY
     python3 "${SCRIPT_DIR}/techweb-control-bridge.py" "$BRIDGE_PORT" "$URL" "$TITLE" >>"$LOG_FILE" 2>&1 &
     BRIDGE_PID=$!
 fi
@@ -471,9 +492,11 @@ run_chromium_once() {
             ;;
     esac
 
-    # Always run Chromium in frameless --app= viewport mode so Tech-Web's native touch bottom bar
-    # replaces desktop Chromium chrome (no desktop tabs, no window buttons, full mobile screen)
-    set -- "$@" "--app=${URL}"
+    # Run Chromium in frameless --kiosk mode so both single-tab and multi-tab sessions
+    # (chrome.tabs.create / target="_blank") stay inside one edge-to-edge mobile viewport
+    # with zero desktop tab strip, zero URL/bookmarks bar, zero min/max/close buttons,
+    # and without triggering Chromium's "Press Esc to exit full screen" banner.
+    set -- "$@" "--kiosk" "${URL}"
 
     target_sock="${SOCK_NAME}"
     if [ ! -S "${HOST_XDG_RT}/${SOCK_NAME}" ]; then
@@ -527,6 +550,22 @@ try:
         if dcs.get(k) != v:
             dcs[k] = v
             changed = True
+
+    bbar = data.get("bookmark_bar")
+    if not isinstance(bbar, dict):
+        bbar = {}
+        data["bookmark_bar"] = bbar
+    if bbar.get("show_on_all_tabs") is not False:
+        bbar["show_on_all_tabs"] = False
+        changed = True
+
+    browser_pref = data.get("browser")
+    if not isinstance(browser_pref, dict):
+        browser_pref = {}
+        data["browser"] = browser_pref
+    if browser_pref.get("custom_chrome_frame") is not False:
+        browser_pref["custom_chrome_frame"] = False
+        changed = True
 
     if changed or not os.path.isfile(pref_path):
         tmp = pref_path + ".twtmp"

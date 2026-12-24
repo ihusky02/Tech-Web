@@ -68,9 +68,14 @@ async function executeCommand(cmd) {
       case "reload":
         if (tab) await chrome.tabs.reload(tab.id);
         break;
-      case "newtab":
-        await chrome.tabs.create({ url: cmd.url || "https://duckduckgo.com", active: true });
+      case "newtab": {
+        const opts = { url: cmd.url || "https://duckduckgo.com", active: true };
+        if (tab && typeof tab.windowId === "number") {
+          opts.windowId = tab.windowId;
+        }
+        await chrome.tabs.create(opts);
         break;
+      }
       case "openapp": {
         const targetUrl = String(cmd.url || "https://duckduckgo.com");
         let targetHost = "";
