@@ -116,6 +116,27 @@ async function executeCommand(cmd) {
           await chrome.tabs.sendMessage(tab.id, cmd).catch(() => {});
         }
         return;
+      case "capture_calendar": {
+        let captured = null;
+        if (tab) {
+          captured = await new Promise((resolve) => {
+            try {
+              chrome.tabs.sendMessage(tab.id, { action: "capture_calendar" }, (resp) => {
+                if (chrome.runtime.lastError) resolve(null);
+                else resolve(resp || null);
+              });
+            } catch (e) {
+              resolve(null);
+            }
+          });
+        }
+        await postJson("/calendar/draft", captured || {
+          title: tab ? String(tab.title || "Tech-Web") : "Tech-Web",
+          url: tab ? String(tab.url || "") : "",
+          selection: ""
+        });
+        return;
+      }
     }
   } catch (e) {
     // Ignore command failures on restricted chrome:// tabs
@@ -146,13 +167,17 @@ async function pollLoop() {
 }
 
 chrome.tabs.onUpdated.addListener((_id, info) => {
+  if (info.url) postJson("/ext/calendar", { hasEvent: false });
   if (info.status || info.title || info.url) pushTabsState();
 });
-chrome.tabs.onActivated.addListener(() => pushTabsState());
+chrome.tabs.onActivated.addListener(() => {
+  postJson("/ext/calendar", { hasEvent: false });
+  pushTabsState();
+});
 chrome.tabs.onCreated.addListener(() => pushTabsState());
 chrome.tabs.onRemoved.addListener(() => pushTabsState());
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
   if (msg.type === "focus") {
     postJson("/ext/focus", {
@@ -160,6 +185,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       placeholder: String(msg.placeholder || ""),
       isPassword: !!msg.isPassword
     });
+  } else if (msg.type === "calendar_detect") {
+    if (sender && sender.tab && sender.tab.active === false) return;
+    if (msg.event && msg.event.title) {
+      postJson("/ext/calendar", {
+        hasEvent: true,
+        event: msg.event,
+        pageUrl: String(msg.url || "")
+      });
+    } else {
+      postJson("/ext/calendar", { hasEvent: false });
+    }
   } else if (msg.type === "nav") {
     executeCommand({ action: msg.dir === "forward" ? "forward" : "back" });
   } else if (msg.type === "sensor") {

@@ -251,8 +251,23 @@
     }
   }
 
-  chrome.runtime.onMessage.addListener((cmd) => {
+  chrome.runtime.onMessage.addListener((cmd, _sender, sendResponse) => {
     if (!cmd || !cmd.action) return;
+    if (cmd.action === "capture_calendar") {
+      if (window !== window.top) return;
+      let sel = "";
+      try { sel = String(window.getSelection ? window.getSelection().toString() : "").trim().slice(0, 1500); } catch (e) {}
+      const detected = (typeof window.__twDetectCalendarEvent === "function") ? window.__twDetectCalendarEvent() : null;
+      sendResponse({
+        ok: true,
+        title: String(document.title || "").slice(0, 200),
+        url: String(location.href || ""),
+        host: String(location.hostname || "").replace(/^www\./, ""),
+        selection: sel,
+        detectedEvent: detected
+      });
+      return true;
+    }
     const active = deepActiveElement();
     const el = isEditable(active) ? active : (lastFocusedEl && lastFocusedEl.isConnected && isEditable(lastFocusedEl) ? lastFocusedEl : null);
     if (cmd.action === "otp") {
@@ -644,4 +659,162 @@
       }
     });
   })();
+
+  // Tech-Calendar Event Detector (top-level page only):
+  // Scans schema.org JSON-LD Events & Google Calendar / .ics links for 1-tap handoff to Tech-Calendar.
+  if (window === window.top) {
+    (function initTechCalendarDetector() {
+      const EVENT_TYPES = new Set([
+        "Event", "MusicEvent", "SportsEvent", "TheaterEvent", "BusinessEvent",
+        "EducationEvent", "SocialEvent", "Festival", "ScreeningEvent",
+        "ExhibitionEvent", "CourseInstance", "SaleEvent", "FoodEvent",
+        "FlightReservation", "LodgingReservation", "MedicalAppointment"
+      ]);
+
+      function hasEventType(obj) {
+        if (!obj || typeof obj !== "object") return false;
+        const t = obj["@type"];
+        if (typeof t === "string") return EVENT_TYPES.has(t);
+        if (Array.isArray(t)) return t.some((x) => typeof x === "string" && EVENT_TYPES.has(x));
+        return false;
+      }
+
+      function flattenJsonLd(node, out) {
+        if (!node || out.length >= 4) return;
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i++) flattenJsonLd(node[i], out);
+          return;
+        }
+        if (typeof node !== "object") return;
+        if (hasEventType(node)) {
+          out.push(node);
+          return;
+        }
+        if (Array.isArray(node["@graph"])) {
+          flattenJsonLd(node["@graph"], out);
+        }
+      }
+
+      function extractLocation(loc) {
+        if (!loc) return "";
+        if (typeof loc === "string") return loc.trim();
+        if (Array.isArray(loc)) return extractLocation(loc[0]);
+        if (typeof loc === "object") {
+          const parts = [];
+          if (typeof loc.name === "string" && loc.name.trim()) parts.push(loc.name.trim());
+          const addr = loc.address;
+          if (typeof addr === "string" && addr.trim()) {
+            parts.push(addr.trim());
+          } else if (addr && typeof addr === "object") {
+            const aParts = [addr.streetAddress, addr.addressLocality].filter((x) => typeof x === "string" && x.trim());
+            if (aParts.length) parts.push(aParts.join(", "));
+          }
+          if (!parts.length && typeof loc.url === "string") parts.push(loc.url.trim());
+          return parts.join(" — ").slice(0, 240);
+        }
+        return "";
+      }
+
+      function detectCalendarEvent() {
+        const host = String(location.hostname || "").replace(/^www\./, "");
+        // 1. JSON-LD schema.org Event
+        try {
+          const scripts = document.querySelectorAll("script[type='application/ld+json']");
+          const found = [];
+          for (let i = 0; i < scripts.length && found.length < 2; i++) {
+            const raw = (scripts[i].textContent || "").trim();
+            if (!raw || raw.length > 120000) continue;
+            try {
+              flattenJsonLd(JSON.parse(raw), found);
+            } catch (e) {}
+          }
+          for (let i = 0; i < found.length; i++) {
+            const ev = found[i];
+            const name = String(ev.name || (ev.reservationFor && ev.reservationFor.name) || "").trim();
+            const start = String(ev.startDate || ev.checkinTime || (ev.reservationFor && ev.reservationFor.departureTime) || "").trim();
+            const end = String(ev.endDate || ev.checkoutTime || (ev.reservationFor && ev.reservationFor.arrivalTime) || "").trim();
+            if (name && start) {
+              return {
+                kind: "jsonld",
+                title: name.slice(0, 180),
+                startIso: start.slice(0, 40),
+                endIso: end.slice(0, 40),
+                location: extractLocation(ev.location || (ev.reservationFor && ev.reservationFor.location)),
+                description: String(ev.description || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 1200),
+                url: String(ev.url || location.href || "").slice(0, 800),
+                sourceLabel: host
+              };
+            }
+          }
+        } catch (e) {}
+
+        // 2. Explicit "Add to Calendar" links (Google Calendar template or .ics/webcal)
+        try {
+          const links = document.querySelectorAll("a[href]");
+          for (let i = 0; i < links.length && i < 300; i++) {
+            const href = String(links[i].href || "");
+            if (!href) continue;
+            if (/^https:\/\/calendar\.google\.com\/calendar\/render\?/i.test(href) && /[?&]text=/i.test(href)) {
+              const u = new URL(href);
+              const title = (u.searchParams.get("text") || document.title || "").trim();
+              if (title) {
+                return {
+                  kind: "gcal",
+                  gcalUrl: href.slice(0, 2000),
+                  title: title.slice(0, 180),
+                  url: String(location.href || "").slice(0, 800),
+                  sourceLabel: host
+                };
+              }
+            }
+            if (/^(?:https?|webcal):\/\/[^\s]+\.ics(?:$|\?)/i.test(href)) {
+              const linkText = String(links[i].textContent || "").trim();
+              const title = (linkText && linkText.length >= 3 && linkText.length <= 120) ? linkText : String(document.title || "iCalendar").slice(0, 120);
+              return {
+                kind: "ics_url",
+                icsUrl: href.replace(/^webcal:/i, "https:").slice(0, 1000),
+                title: title,
+                url: String(location.href || "").slice(0, 800),
+                sourceLabel: host
+              };
+            }
+          }
+        } catch (e) {}
+
+        return null;
+      }
+
+      window.__twDetectCalendarEvent = detectCalendarEvent;
+
+      let lastSig = "";
+      let scanTimer = null;
+
+      function reportCalendarDetection() {
+        const ev = detectCalendarEvent();
+        const sig = ev ? JSON.stringify([ev.kind, ev.title, ev.startIso || ev.gcalUrl || ev.icsUrl || ""]) : "";
+        if (sig === lastSig) return;
+        lastSig = sig;
+        try {
+          chrome.runtime.sendMessage({
+            type: "calendar_detect",
+            url: String(location.href || ""),
+            event: ev
+          });
+        } catch (e) {}
+      }
+
+      function scheduleScan(delayMs) {
+        if (scanTimer) clearTimeout(scanTimer);
+        scanTimer = setTimeout(reportCalendarDetection, delayMs);
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", () => scheduleScan(450), { once: true });
+      } else {
+        scheduleScan(450);
+      }
+      window.addEventListener("load", () => scheduleScan(700), { once: true });
+      window.addEventListener("popstate", () => scheduleScan(600));
+    })();
+  }
 })();

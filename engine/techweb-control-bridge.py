@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -20,13 +21,234 @@ import sys
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Set
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 OTP_HANDOFF_PATH = os.path.expanduser("~/.local/share/harbour-fishmessage/otp_handoff.json")
 OTP_MAX_BYTES = 512
 OTP_MAX_TTL_SECONDS = 120
 _OTP_STRICT_RE = re.compile(r"^[0-9]{4,8}$")
 _OTP_SENDER_CLEAN_RE = re.compile(r"[^A-Za-z0-9 ._-]+")
+
+CALENDAR_INBOX_DIR = Path.home() / "Documents" / ".techsuite"
+CALENDAR_INBOX_FILE = CALENDAR_INBOX_DIR / "calendar_draft.json"
+CALENDAR_INBOX_TTL = 300
+_GCAL_DT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$")
+_CAL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sailfish_session_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    uid = os.getuid()
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        env["WAYLAND_DISPLAY"] = "../../display/wayland-0" if os.path.exists("/run/display/wayland-0") else "wayland-0"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/dbus/user_bus_socket"
+    return env
+
+
+def _clean_single(val: Any, max_len: int = 200) -> str:
+    s = _CAL_CTRL_RE.sub(" ", str(val or ""))
+    return re.sub(r"\s+", " ", s).strip()[:max_len]
+
+
+def _gcal_stamp_to_iso(token: str) -> Tuple[str, bool]:
+    m = _GCAL_DT_RE.fullmatch(str(token or "").strip())
+    if not m:
+        return ("", False)
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if m.group(4) is None:
+        return (f"{y:04d}-{mo:02d}-{d:02d}", True)
+    hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
+    if m.group(7) == "Z":
+        return (f"{y:04d}-{mo:02d}-{d:02d}T{hh:02d}:{mm:02d}:{ss:02d}Z", False)
+    return (f"{y:04d}-{mo:02d}-{d:02d}T{hh:02d}:{mm:02d}:{ss:02d}", False)
+
+
+def parse_google_calendar_url(gcal_url: str, fallback_url: str = "", source_label: str = "") -> Dict[str, Any]:
+    """Parse a Google Calendar render template URL into a TechSuite calendar.draft_event v1 payload."""
+    parsed = urllib.parse.urlparse(str(gcal_url or ""))
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+
+    def _q(k: str) -> str:
+        vals = qs.get(k)
+        return vals[0] if vals else ""
+
+    title = _clean_single(_q("text"), 180)
+    location = _clean_single(_q("location"), 260)
+    details = str(_q("details") or "").strip()[:3000]
+    dates_raw = _q("dates")
+    start_iso = ""
+    end_iso = ""
+    all_day = False
+    if "/" in dates_raw:
+        s_tok, e_tok = dates_raw.split("/", 1)
+        start_iso, s_date_only = _gcal_stamp_to_iso(s_tok)
+        end_iso, e_date_only = _gcal_stamp_to_iso(e_tok)
+        all_day = s_date_only
+        if all_day and e_date_only and start_iso and end_iso and end_iso > start_iso:
+            try:
+                ed = datetime.strptime(end_iso, "%Y-%m-%d").date() - timedelta(days=1)
+                end_iso = ed.strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+    elif dates_raw:
+        start_iso, all_day = _gcal_stamp_to_iso(dates_raw)
+
+    payload: Dict[str, Any] = {
+        "v": 1,
+        "action": "calendar.draft_event",
+        "sourceApp": "tech-web",
+        "sourceLabel": _clean_single(source_label or "Google Calendar", 80),
+        "title": title or "Web Event",
+        "location": location,
+        "description": details,
+        "allDay": all_day,
+        "sourceRef": {"url": fallback_url or gcal_url},
+    }
+    if start_iso:
+        payload["startIso"] = start_iso
+    if end_iso:
+        payload["endIso"] = end_iso
+    return payload
+
+
+def build_web_calendar_draft(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a TechSuite calendar.draft_event (v1) payload from detected event or webpage."""
+    ev = raw.get("detectedEvent") if isinstance(raw.get("detectedEvent"), dict) else None
+    if ev is None and isinstance(raw.get("event"), dict):
+        ev = raw["event"]
+
+    page_url = _clean_single(raw.get("url") or raw.get("pageUrl") or "", 1000)
+    page_title = _clean_single(raw.get("title") or "", 180)
+    host = _clean_single(raw.get("host") or "", 80)
+    if not host and page_url:
+        try:
+            host = urllib.parse.urlparse(page_url).hostname or ""
+            host = re.sub(r"^www\.", "", host)
+        except Exception:
+            host = ""
+
+    if ev and ev.get("kind") == "gcal" and ev.get("gcalUrl"):
+        return parse_google_calendar_url(str(ev["gcalUrl"]), fallback_url=page_url, source_label=str(ev.get("sourceLabel") or host))
+
+    if ev and ev.get("title"):
+        payload: Dict[str, Any] = {
+            "v": 1,
+            "action": "calendar.draft_event",
+            "sourceApp": "tech-web",
+            "sourceLabel": _clean_single(ev.get("sourceLabel") or host or "Tech-Web", 80),
+            "title": _clean_single(ev.get("title"), 180),
+            "location": _clean_single(ev.get("location"), 260),
+            "description": str(ev.get("description") or "").strip()[:3000],
+            "sourceRef": {"url": _clean_single(ev.get("url") or page_url, 1000)},
+        }
+        if ev.get("startIso"):
+            payload["startIso"] = _clean_single(ev.get("startIso"), 64)
+        if ev.get("endIso"):
+            payload["endIso"] = _clean_single(ev.get("endIso"), 64)
+        return payload
+
+    selection = str(raw.get("selection") or "").strip()[:2000]
+    desc_parts = []
+    if selection:
+        desc_parts.append(selection)
+    if page_url:
+        desc_parts.append(page_url)
+    return {
+        "v": 1,
+        "action": "calendar.draft_event",
+        "sourceApp": "tech-web",
+        "sourceLabel": host or "Tech-Web",
+        "title": page_title or host or "Web Page",
+        "location": "",
+        "description": "\n\n".join(desc_parts)[:3500],
+        "sourceRef": {"url": page_url},
+    }
+
+
+def _write_calendar_inbox(payload: Dict[str, Any]) -> Tuple[bool, str]:
+    try:
+        CALENDAR_INBOX_DIR.mkdir(parents=True, exist_ok=True)
+        if os.path.islink(str(CALENDAR_INBOX_FILE)):
+            return (False, "unsafe_symlink")
+        enriched = dict(payload)
+        enriched["ts"] = int(time.time())
+        enriched["ttl"] = CALENDAR_INBOX_TTL
+        raw_bytes = json.dumps(enriched, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        tmp_path = CALENDAR_INBOX_DIR / f".calendar_draft.{os.getpid()}.tmp"
+        if os.path.islink(str(tmp_path)):
+            os.unlink(str(tmp_path))
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(str(tmp_path), 0o600)
+        os.replace(str(tmp_path), str(CALENDAR_INBOX_FILE))
+        return (True, "")
+    except OSError as exc:
+        return (False, str(exc))
+
+
+def dispatch_to_tech_calendar(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Dispatch a calendar.draft_event v1 payload to Tech-Calendar via Session D-Bus or inbox fallback."""
+    env = _sailfish_session_env()
+    payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+    if shutil.which("dbus-send") is not None:
+        try:
+            proc = subprocess.run(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--type=method_call",
+                    "--print-reply",
+                    "--dest=org.techsuite.Calendar",
+                    "/calendar",
+                    "org.techsuite.Calendar.draftEvent",
+                    f"string:{payload_json}",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                return {"ok": True, "transport": "dbus", "title": payload.get("title", "")}
+        except Exception:
+            pass
+
+    ok, err = _write_calendar_inbox(payload)
+    if not ok:
+        return {"ok": False, "error": err or "calendar_dispatch_failed"}
+
+    # Try launching Tech-Calendar directly so the user immediately sees the draft
+    try:
+        if shutil.which("sailjail") and os.path.isfile("/usr/share/applications/harbour-tech-calendar.desktop"):
+            subprocess.Popen(
+                ["sailjail", "-p", "harbour-tech-calendar.desktop", "--", "sailfish-qml", "harbour-tech-calendar"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        elif shutil.which("sailfish-qml"):
+            subprocess.Popen(
+                ["sailfish-qml", "harbour-tech-calendar"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except Exception:
+        pass
+    return {"ok": True, "transport": "inbox", "title": payload.get("title", "")}
 
 
 def _unlink_otp_safely() -> None:
@@ -135,6 +357,7 @@ class ControlState:
         }
         self._last_otp_sig = ""
         self._otp_cached: Dict[str, Any] = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
+        self._cal_cached: Dict[str, Any] = {"ok": True, "hasEvent": False, "title": "", "sub": "", "raw": None}
         t = threading.Thread(target=self._otp_watcher_loop, daemon=True)
         t.start()
 
@@ -169,7 +392,41 @@ class ControlState:
                 "state": dict(self.state),
                 "focus": dict(self.focus),
                 "otp": dict(self._otp_cached),
+                "calendar": {
+                    "ok": True,
+                    "hasEvent": bool(self._cal_cached.get("hasEvent")),
+                    "title": str(self._cal_cached.get("title") or ""),
+                    "sub": str(self._cal_cached.get("sub") or ""),
+                },
             }
+
+    def update_calendar_event(self, data: Dict[str, Any]) -> None:
+        with self.lock:
+            if data.get("hasEvent") and isinstance(data.get("event"), dict) and data["event"].get("title"):
+                ev = data["event"]
+                title = _clean_single(ev.get("title"), 100)
+                sub_parts = []
+                if ev.get("startIso"):
+                    sub_parts.append(_clean_single(ev.get("startIso"), 16).replace("T", " "))
+                if ev.get("sourceLabel"):
+                    sub_parts.append(_clean_single(ev.get("sourceLabel"), 40))
+                self._cal_cached = {
+                    "ok": True,
+                    "hasEvent": True,
+                    "title": title,
+                    "sub": " • ".join(sub_parts),
+                    "raw": {"event": ev, "pageUrl": str(data.get("pageUrl") or "")},
+                }
+            else:
+                self._cal_cached = {"ok": True, "hasEvent": False, "title": "", "sub": "", "raw": None}
+            self._notify_ui_locked()
+
+    def pop_calendar_event(self) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            raw = self._cal_cached.get("raw")
+            self._cal_cached = {"ok": True, "hasEvent": False, "title": "", "sub": "", "raw": None}
+            self._notify_ui_locked()
+            return raw if isinstance(raw, dict) else None
 
     def clear_otp_cache(self) -> None:
         with self.lock:
@@ -454,6 +711,26 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
             elif path == "/ext/focus":
                 ctrl.update_focus(body)
                 self._send_json({"ok": True})
+            elif path == "/ext/calendar":
+                ctrl.update_calendar_event(body)
+                self._send_json({"ok": True})
+            elif path == "/calendar/send-detected":
+                raw_ev = ctrl.pop_calendar_event()
+                if not raw_ev:
+                    self._send_json({"ok": False, "error": "no_detected_event"})
+                else:
+                    draft = build_web_calendar_draft(raw_ev)
+                    self._send_json(dispatch_to_tech_calendar(draft))
+            elif path == "/calendar/dismiss":
+                ctrl.pop_calendar_event()
+                self._send_json({"ok": True})
+            elif path == "/calendar/send-page":
+                power.wake_renderers()
+                ctrl.push_command({"action": "capture_calendar"})
+                self._send_json({"ok": True, "queued": True})
+            elif path == "/calendar/draft":
+                draft = build_web_calendar_draft(body if isinstance(body, dict) else {})
+                self._send_json(dispatch_to_tech_calendar(draft))
             elif path == "/navigate":
                 power.wake_renderers()
                 ctrl.push_command({"action": "navigate", "url": _normalize_url(str(body.get("url") or ""))})

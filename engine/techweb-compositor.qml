@@ -43,6 +43,8 @@ WaylandCompositor {
     property int lastUiVer: 0
     property string pendingOtpCode: ""
     property string pendingOtpSender: ""
+    property string pendingCalTitle: ""
+    property string pendingCalSub: ""
     property string gesturePreview: ""
 
     function displayHost(u) {
@@ -106,6 +108,14 @@ WaylandCompositor {
         } else {
             compositor.pendingOtpCode = ""
             compositor.pendingOtpSender = ""
+        }
+        var cal = snap.calendar
+        if (cal && cal.ok && cal.hasEvent && cal.title) {
+            compositor.pendingCalTitle = String(cal.title)
+            compositor.pendingCalSub = String(cal.sub || "")
+        } else {
+            compositor.pendingCalTitle = ""
+            compositor.pendingCalSub = ""
         }
     }
 
@@ -180,6 +190,24 @@ WaylandCompositor {
         pendingOtpCode = ""
         pendingOtpSender = ""
         bridgeRequest("POST", "/otp/dismiss", {}, null)
+    }
+
+    function sendDetectedCalendarEvent() {
+        if (!pendingCalTitle) return
+        pendingCalTitle = ""
+        pendingCalSub = ""
+        bridgeRequest("POST", "/calendar/send-detected", {}, null)
+    }
+
+    function dismissPendingCalendar() {
+        pendingCalTitle = ""
+        pendingCalSub = ""
+        bridgeRequest("POST", "/calendar/dismiss", {}, null)
+    }
+
+    function sendCurrentPageToCalendar() {
+        drawerOpen = false
+        bridgeRequest("POST", "/calendar/send-page", {}, null)
     }
 
     function syncToplevelSize() {
@@ -474,6 +502,28 @@ WaylandCompositor {
                                         Qt.quit()
                                     }
                                 }
+                            }
+                        }
+
+                        // Tech-Calendar one-tap handoff for current webpage / selection
+                        Rectangle {
+                            width: parent.width
+                            height: 42 * hostWin.s
+                            radius: 12 * hostWin.s
+                            color: "#0f2a24"
+                            border.color: "#2ee59d"
+                            border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "📅 Zapisz stronę / zaznaczenie w Tech-Calendar"
+                                color: "#2ee59d"
+                                font.pixelSize: 12 * hostWin.s
+                                font.bold: true
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: compositor.sendCurrentPageToCalendar()
                             }
                         }
 
@@ -866,6 +916,70 @@ WaylandCompositor {
                         MouseArea {
                             anchors.fill: parent
                             onClicked: compositor.dismissPendingOtp()
+                        }
+                    }
+                }
+            }
+
+            // 5c. One-Tap Tech-Calendar Event Pill (detected JSON-LD Event / Google Calendar / .ics)
+            Rectangle {
+                id: calendarBanner
+                z: 74
+                visible: compositor.pendingCalTitle.length > 0
+                         && compositor.pendingOtpCode.length < 4
+                         && !compositor.addressSheetOpen
+                         && !compositor.drawerOpen
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: 10 * hostWin.s
+                anchors.rightMargin: 10 * hostWin.s
+                anchors.bottom: compositor.webInputOpen
+                                ? webInputDock.top
+                                : (bottomNavBar.visible ? bottomNavBar.top : parent.bottom)
+                anchors.bottomMargin: 8 * hostWin.s
+                height: 46 * hostWin.s
+                radius: 23 * hostWin.s
+                color: "#0d2923"
+                border.color: "#2ee59d"
+                border.width: Math.max(2, Math.round(hostWin.s * 0.7))
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 14 * hostWin.s
+                    anchors.rightMargin: 6 * hostWin.s
+                    spacing: 8 * hostWin.s
+
+                    Text {
+                        width: parent.width - 42 * hostWin.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "📅 Tech-Calendar: " + compositor.pendingCalTitle
+                              + (compositor.pendingCalSub.length > 0 ? (" (" + compositor.pendingCalSub + ")") : "")
+                        color: "#2ee59d"
+                        font.pixelSize: 13 * hostWin.s
+                        font.bold: true
+                        elide: Text.ElideRight
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: compositor.sendDetectedCalendarEvent()
+                        }
+                    }
+
+                    Rectangle {
+                        width: 32 * hostWin.s
+                        height: 32 * hostWin.s
+                        radius: 16 * hostWin.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: "#164037"
+                        Text {
+                            anchors.centerIn: parent
+                            text: "✕"
+                            color: "#c8f7e4"
+                            font.pixelSize: 13 * hostWin.s
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: compositor.dismissPendingCalendar()
                         }
                     }
                 }
