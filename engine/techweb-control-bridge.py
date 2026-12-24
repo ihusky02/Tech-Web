@@ -358,28 +358,97 @@ class ControlState:
         self._last_otp_sig = ""
         self._otp_cached: Dict[str, Any] = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
         self._cal_cached: Dict[str, Any] = {"ok": True, "hasEvent": False, "title": "", "sub": "", "raw": None}
-        t = threading.Thread(target=self._otp_watcher_loop, daemon=True)
-        t.start()
+        self._upd_cached: Dict[str, Any] = {"ok": True, "hasUpdate": False, "currentVersion": "", "latestVersion": "", "channel": "stable"}
+        threading.Thread(target=self._otp_watcher_loop, daemon=True).start()
+        threading.Thread(target=self._update_check_worker, daemon=True).start()
 
     def _notify_ui_locked(self) -> None:
         self.ui_ver += 1
         self.ui_cond.notify_all()
 
+    def _parse_ver(self, v: str) -> Tuple[int, int, int, int, int]:
+        s = (v or "").strip().lstrip("vV")
+        main_part, _, pre_part = s.partition("-")
+        nums = [int(x) for x in re.findall(r"\d+", main_part)[:3]]
+        while len(nums) < 3:
+            nums.append(0)
+        if pre_part:
+            pre_nums = [int(x) for x in re.findall(r"\d+", pre_part)]
+            return (nums[0], nums[1], nums[2], 0, pre_nums[0] if pre_nums else 0)
+        return (nums[0], nums[1], nums[2], 1, 0)
+
+    def _update_check_worker(self) -> None:
+        """One-shot lightweight background GitHub check so the browser drawer shows available updates."""
+        time.sleep(3.5)
+        try:
+            data_dir = Path.home() / ".local" / "share" / "harbour-tech-web"
+            cur = ""
+            for vp in (
+                data_dir / "runtime" / "VERSION",
+                Path("/usr/share/harbour-tech-web/VERSION"),
+                Path(__file__).resolve().parent.parent / "VERSION",
+            ):
+                if vp.is_file():
+                    cur = vp.read_text(encoding="utf-8", errors="ignore").strip()
+                    if cur:
+                        break
+            cur = cur or "0.1.0"
+            ch_file = data_dir / "update_channel"
+            channel = "alpha" if "-alpha" in cur.lower() else "stable"
+            if ch_file.is_file():
+                raw_ch = ch_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                if raw_ch in ("stable", "alpha"):
+                    channel = raw_ch
+            repo = "ihusky02/Tech-Web-alpha" if channel == "alpha" else "ihusky02/Tech-Web"
+            api_url = (
+                f"https://api.github.com/repos/{repo}/releases?per_page=5"
+                if channel == "alpha"
+                else f"https://api.github.com/repos/{repo}/releases/latest"
+            )
+            req = urllib.request.Request(
+                api_url,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": f"Tech-Web/{cur}"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                raw_data = json.loads(resp.read(131072).decode("utf-8", errors="replace"))
+            if isinstance(raw_data, list):
+                valid = [r for r in raw_data if isinstance(r, dict) and not r.get("draft")]
+                rel = valid[0] if valid else {}
+            else:
+                rel = raw_data if isinstance(raw_data, dict) else {}
+            tag = str(rel.get("tag_name") or "").strip()
+            latest = tag.lstrip("vV") if tag else cur
+            has_upd = bool(tag) and (self._parse_ver(tag) > self._parse_ver(cur))
+            with self.lock:
+                self._upd_cached = {
+                    "ok": True,
+                    "hasUpdate": has_upd,
+                    "currentVersion": cur,
+                    "latestVersion": latest,
+                    "channel": channel,
+                }
+                self._notify_ui_locked()
+        except Exception:
+            pass
+
     def _otp_watcher_loop(self) -> None:
         """Watch FishMessage OTP file off the UI thread and wake long-poll immediately on change."""
         while True:
-            otp = read_validated_otp()
-            if otp:
-                sig = f"{otp['code']}|{otp['sender']}|{otp['ts']}"
-                obj: Dict[str, Any] = {"ok": True, "hasOtp": True, **otp}
-            else:
-                sig = ""
-                obj = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
-            with self.lock:
-                if sig != self._last_otp_sig:
-                    self._last_otp_sig = sig
-                    self._otp_cached = obj
-                    self._notify_ui_locked()
+            try:
+                otp = read_validated_otp()
+                if otp:
+                    sig = f"{otp['code']}|{otp['sender']}|{otp['ts']}"
+                    obj: Dict[str, Any] = {"ok": True, "hasOtp": True, **otp}
+                else:
+                    sig = ""
+                    obj = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
+                with self.lock:
+                    if sig != self._last_otp_sig:
+                        self._last_otp_sig = sig
+                        self._otp_cached = obj
+                        self._notify_ui_locked()
+            except Exception:
+                pass
             time.sleep(0.75)
 
     def wait_ui_snapshot(self, since_ver: int, timeout: float = 25.0) -> Dict[str, Any]:
@@ -398,6 +467,7 @@ class ControlState:
                     "title": str(self._cal_cached.get("title") or ""),
                     "sub": str(self._cal_cached.get("sub") or ""),
                 },
+                "update": dict(self._upd_cached),
             }
 
     def update_calendar_event(self, data: Dict[str, Any]) -> None:
@@ -630,7 +700,10 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def _read_json(self) -> Dict[str, Any]:
             n = int(self.headers.get("Content-Length") or "0")
@@ -775,16 +848,17 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 self._send_json(power.sleep_renderers())
             elif path == "/power/wake":
                 self._send_json(power.wake_renderers())
-            elif path == "/open-settings":
+            elif path in ("/open-settings", "/open-updates"):
                 try:
-                    env = dict(os.environ)
-                    uid = os.getuid()
-                    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
-                    env["XDG_RUNTIME_DIR"] = rt
-                    if not env.get("WAYLAND_DISPLAY"):
-                        env["WAYLAND_DISPLAY"] = "../../display/wayland-0" if os.path.exists("/run/display/wayland-0") else "wayland-0"
-                    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
-                        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/dbus/user_bus_socket"
+                    env = _sailfish_session_env()
+                    if path == "/open-updates":
+                        env["TECHWEB_START_PAGE"] = "updates"
+                        try:
+                            flag_path = Path.home() / ".local" / "share" / "harbour-tech-web" / ".start_page"
+                            flag_path.parent.mkdir(parents=True, exist_ok=True)
+                            flag_path.write_text("updates\n", encoding="utf-8")
+                        except OSError:
+                            pass
                     subprocess.Popen(
                         ["sailfish-qml", "harbour-tech-web"],
                         env=env,

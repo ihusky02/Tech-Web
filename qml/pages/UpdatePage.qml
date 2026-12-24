@@ -6,6 +6,8 @@ Page {
 
     property string activeChannel: "stable"
     property string activeRepo: "ihusky02/Tech-Web"
+    property string engineLogText: ""
+    property bool showEngineLog: false
 
     function refreshChannel() {
         appWindow.callBackend("get_update_channel", [], function(res) {
@@ -14,6 +16,27 @@ Page {
                 updatePage.activeRepo = res.repo || "ihusky02/Tech-Web"
                 channelCombo.currentIndex = (res.channel === "alpha") ? 1 : 0
             }
+        })
+    }
+
+    function switchChannel(ch) {
+        appWindow.callBackend("set_update_channel", [ch], function(res) {
+            if (res && res.channel) {
+                updatePage.activeChannel = res.channel
+                updatePage.activeRepo = res.repo
+                appWindow.updateAvailable = false
+                appWindow.latestNotes = ""
+                appWindow.latestDownloadUrl = ""
+                appWindow.updateStatusText = ""
+                appWindow.checkForUpdates(true)
+            }
+        })
+    }
+
+    function loadEngineLog() {
+        appWindow.callBackend("get_engine_log_tail", [35], function(txt) {
+            updatePage.engineLogText = txt ? String(txt) : "(brak logów)"
+            updatePage.showEngineLog = true
         })
     }
 
@@ -49,25 +72,11 @@ Page {
                 menu: ContextMenu {
                     MenuItem {
                         text: "Stable (ihusky02/Tech-Web)"
-                        onClicked: {
-                            appWindow.callBackend("set_update_channel", ["stable"], function(res) {
-                                if (res) {
-                                    updatePage.activeChannel = res.channel
-                                    updatePage.activeRepo = res.repo
-                                }
-                            })
-                        }
+                        onClicked: updatePage.switchChannel("stable")
                     }
                     MenuItem {
                         text: "Alpha (ihusky02/Tech-Web-alpha)"
-                        onClicked: {
-                            appWindow.callBackend("set_update_channel", ["alpha"], function(res) {
-                                if (res) {
-                                    updatePage.activeChannel = res.channel
-                                    updatePage.activeRepo = res.repo
-                                }
-                            })
-                        }
+                        onClicked: updatePage.switchChannel("alpha")
                     }
                 }
             }
@@ -122,6 +131,38 @@ Page {
                 enabled: !appWindow.updateInstalling
                 text: appWindow.trFmt("download_and_install", { ver: appWindow.latestVersion })
                 onClicked: appWindow.installLatestUpdate()
+            }
+
+            Button {
+                visible: appWindow.updateInstalledNeedsRestart
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "Uruchom ponownie Tech-Web"
+                onClicked: {
+                    appWindow.callBackend("restart_browser_after_update", [], function() {
+                        Qt.quit()
+                    })
+                }
+            }
+
+            SectionHeader {
+                text: "Diagnostyka silnika"
+            }
+
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: updatePage.showEngineLog ? "Odśwież log silnika" : "Pokaż ostatni log silnika"
+                onClicked: updatePage.loadEngineLog()
+            }
+
+            Label {
+                visible: updatePage.showEngineLog
+                x: Theme.horizontalPageMargin
+                width: parent.width - Theme.horizontalPageMargin * 2
+                text: updatePage.engineLogText
+                font.pixelSize: Theme.fontSizeTiny
+                font.family: "monospace"
+                color: Theme.secondaryColor
+                wrapMode: Text.WrapAnywhere
             }
         }
 

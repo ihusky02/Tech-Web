@@ -45,6 +45,10 @@ WaylandCompositor {
     property string pendingOtpSender: ""
     property string pendingCalTitle: ""
     property string pendingCalSub: ""
+    property bool updateAvailable: false
+    property string updateLatestVersion: ""
+    property string updateChannel: "stable"
+    property bool updateBannerDismissed: false
     property string gesturePreview: ""
 
     function displayHost(u) {
@@ -116,6 +120,12 @@ WaylandCompositor {
         } else {
             compositor.pendingCalTitle = ""
             compositor.pendingCalSub = ""
+        }
+        var upd = snap.update
+        if (upd && upd.ok) {
+            compositor.updateAvailable = !!upd.hasUpdate
+            compositor.updateLatestVersion = String(upd.latestVersion || "")
+            compositor.updateChannel = String(upd.channel || "stable")
         }
     }
 
@@ -210,15 +220,25 @@ WaylandCompositor {
         bridgeRequest("POST", "/calendar/send-page", {}, null)
     }
 
+    function openUpdatesPage() {
+        drawerOpen = false
+        updateBannerDismissed = true
+        bridgeRequest("POST", "/open-updates", {}, null)
+    }
+
     function syncToplevelSize() {
-        if (!activeToplevel) return
+        if (!activeToplevel || !activeShellItem || !activeShellItem.surface) return
         var s = Math.max(1, compositor.uiScale)
         var w = Math.max(320, Math.round(hostWin.width / s))
         var h = Math.max(240, Math.round(hostWin.viewportHeight / s))
         // Fullscreen paired with Chromium --kiosk keeps single-tab and multi-tab views
         // completely free of desktop tab strip, URL/bookmarks bars, min/max/close buttons,
         // and Chromium's "Press Esc to exit full screen" bubble.
-        activeToplevel.sendFullscreen(Qt.size(w, h))
+        try {
+            activeToplevel.sendFullscreen(Qt.size(w, h))
+        } catch (e) {
+            // Toplevel may already be tearing down during tab/window close
+        }
     }
 
     Component.onDestruction: {
@@ -505,25 +525,59 @@ WaylandCompositor {
                             }
                         }
 
-                        // Tech-Calendar one-tap handoff for current webpage / selection
-                        Rectangle {
+                        // Tech-Calendar + Updates quick action row
+                        Row {
                             width: parent.width
-                            height: 42 * hostWin.s
-                            radius: 12 * hostWin.s
-                            color: "#0f2a24"
-                            border.color: "#2ee59d"
-                            border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                            spacing: 8 * hostWin.s
 
-                            Text {
-                                anchors.centerIn: parent
-                                text: "📅 Zapisz stronę / zaznaczenie w Tech-Calendar"
-                                color: "#2ee59d"
-                                font.pixelSize: 12 * hostWin.s
-                                font.bold: true
+                            Rectangle {
+                                width: (parent.width - 8 * hostWin.s) * 0.56
+                                height: 42 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: "#0f2a24"
+                                border.color: "#2ee59d"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 12 * hostWin.s
+                                    horizontalAlignment: Text.AlignHCenter
+                                    elide: Text.ElideRight
+                                    text: "📅 Do Tech-Calendar"
+                                    color: "#2ee59d"
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.sendCurrentPageToCalendar()
+                                }
                             }
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: compositor.sendCurrentPageToCalendar()
+
+                            Rectangle {
+                                width: (parent.width - 8 * hostWin.s) * 0.44
+                                height: 42 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: compositor.updateAvailable ? "#0d2a3d" : "#172742"
+                                border.color: compositor.updateAvailable ? "#00e5ff" : "#2b456e"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 12 * hostWin.s
+                                    horizontalAlignment: Text.AlignHCenter
+                                    elide: Text.ElideRight
+                                    text: compositor.updateAvailable && compositor.updateLatestVersion.length > 0
+                                          ? ("⬆ v" + compositor.updateLatestVersion)
+                                          : "⬆ Aktualizacje"
+                                    color: compositor.updateAvailable ? "#00e5ff" : "#cfe4ff"
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: compositor.updateAvailable
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.openUpdatesPage()
+                                }
                             }
                         }
 
@@ -980,6 +1034,72 @@ WaylandCompositor {
                         MouseArea {
                             anchors.fill: parent
                             onClicked: compositor.dismissPendingCalendar()
+                        }
+                    }
+                }
+            }
+
+            // 5d. One-Tap App Update Pill (opens Tech-Web UpdatePage directly)
+            Rectangle {
+                id: updateBanner
+                z: 73
+                visible: compositor.updateAvailable
+                         && !compositor.updateBannerDismissed
+                         && compositor.updateLatestVersion.length > 0
+                         && compositor.pendingOtpCode.length < 4
+                         && compositor.pendingCalTitle.length === 0
+                         && !compositor.addressSheetOpen
+                         && !compositor.drawerOpen
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: 10 * hostWin.s
+                anchors.rightMargin: 10 * hostWin.s
+                anchors.bottom: compositor.webInputOpen
+                                ? webInputDock.top
+                                : (bottomNavBar.visible ? bottomNavBar.top : parent.bottom)
+                anchors.bottomMargin: 8 * hostWin.s
+                height: 44 * hostWin.s
+                radius: 22 * hostWin.s
+                color: "#0d2238"
+                border.color: "#00e5ff"
+                border.width: Math.max(2, Math.round(hostWin.s * 0.65))
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 14 * hostWin.s
+                    anchors.rightMargin: 6 * hostWin.s
+                    spacing: 8 * hostWin.s
+
+                    Text {
+                        width: parent.width - 42 * hostWin.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "⬆ Dostępna aktualizacja Tech-Web v" + compositor.updateLatestVersion
+                        color: "#00e5ff"
+                        font.pixelSize: 13 * hostWin.s
+                        font.bold: true
+                        elide: Text.ElideRight
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: compositor.openUpdatesPage()
+                        }
+                    }
+
+                    Rectangle {
+                        width: 30 * hostWin.s
+                        height: 30 * hostWin.s
+                        radius: 15 * hostWin.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: "#1b3352"
+                        Text {
+                            anchors.centerIn: parent
+                            text: "✕"
+                            color: "#cfe4ff"
+                            font.pixelSize: 12 * hostWin.s
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: compositor.updateBannerDismissed = true
                         }
                     }
                 }
@@ -1865,21 +1985,21 @@ WaylandCompositor {
                 if (surfaceContainer) {
                     for (var i = surfaceContainer.children.length - 1; i >= 0; i--) {
                         var ch = surfaceContainer.children[i]
-                        if (ch && ch !== shellItem) {
+                        if (ch && ch !== shellItem && ch.surface) {
                             surviving = ch
                             break
                         }
                     }
                 }
+                if (compositor.activeShellItem === shellItem) {
+                    compositor.activeShellItem = surviving
+                    compositor.activeToplevel = surviving ? (surviving.toplevelObj || null) : null
+                }
                 destroy()
                 if (surviving) {
-                    compositor.activeShellItem = surviving
-                    compositor.activeToplevel = surviving.toplevelObj || null
                     surviving.forceActiveFocus()
-                    compositor.syncToplevelSize()
+                    Qt.callLater(compositor.syncToplevelSize)
                 } else {
-                    compositor.activeShellItem = null
-                    compositor.activeToplevel = null
                     Qt.quit()
                 }
             }
@@ -2016,10 +2136,6 @@ WaylandCompositor {
         }
     }
 
-    XdgDecorationManagerV1 {
-        preferredMode: XdgToplevel.ServerSideDecoration
-    }
-
     XdgShell {
         id: xdgShell
 
@@ -2033,7 +2149,7 @@ WaylandCompositor {
             if (item) {
                 item.forceActiveFocus()
             }
-            compositor.syncToplevelSize()
+            Qt.callLater(compositor.syncToplevelSize)
         }
 
         onPopupCreated: {

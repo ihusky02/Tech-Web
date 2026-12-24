@@ -256,16 +256,61 @@ def _parse_ver(v: str) -> Tuple[int, int, int, int, int]:
 
 
 def get_update_channel() -> Dict[str, str]:
-    ch = "stable"
+    ch = "alpha" if "-alpha" in get_current_version().lower() else "stable"
     try:
         if UPDATE_CHANNEL_FILE.is_file():
             raw = UPDATE_CHANNEL_FILE.read_text(encoding="utf-8", errors="ignore").strip().lower()
-            if raw == "alpha":
-                ch = "alpha"
+            if raw in ("stable", "alpha"):
+                ch = raw
     except OSError:
         pass
     repo = GITHUB_REPO_ALPHA if ch == "alpha" else GITHUB_REPO_STABLE
     return {"channel": ch, "repo": repo}
+
+
+def consume_start_page() -> str:
+    """Return requested initial page ('updates' or '') and clear one-shot flag."""
+    env_page = (os.environ.get("TECHWEB_START_PAGE") or "").strip().lower()
+    flag_file = USER_DATA_DIR / ".start_page"
+    file_page = ""
+    try:
+        if flag_file.is_file():
+            file_page = flag_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            flag_file.unlink()
+    except OSError:
+        pass
+    chosen = file_page or env_page
+    return chosen if chosen in ("updates",) else ""
+
+
+def get_engine_log_tail(max_lines: int = 35) -> str:
+    """Return last lines of engine_last.log for in-app crash diagnostics."""
+    log_path = USER_DATA_DIR / "engine_last.log"
+    try:
+        if not log_path.is_file():
+            return ""
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max(5, int(max_lines)):])
+    except OSError:
+        return ""
+
+
+def restart_browser_after_update() -> Dict[str, Any]:
+    """Stop any running Tech-Web browser instance and launch the newly updated runtime."""
+    pid_file = USER_DATA_DIR / "run-default.pids"
+    try:
+        if pid_file.is_file():
+            for line in pid_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    try:
+                        os.kill(int(line), 15)
+                    except OSError:
+                        pass
+            time.sleep(0.5)
+    except OSError:
+        pass
+    return launch_url("https://duckduckgo.com", "", "Tech-Web", "")
 
 
 def set_update_channel(channel: str) -> Dict[str, str]:
@@ -1538,7 +1583,7 @@ def install_update(download_url: str, sha256_url: str = "", target_version: str 
                 shutil.copytree(str(src_root / "python"), str(staging / "python"))
             if (src_root / "engine").is_dir():
                 shutil.copytree(str(src_root / "engine"), str(staging / "engine"))
-                for sh in (staging / "engine").glob("*.sh"):
+                for sh in list((staging / "engine").glob("*.sh")) + list((staging / "engine").glob("*.py")):
                     try:
                         os.chmod(str(sh), 0o755)
                     except OSError:

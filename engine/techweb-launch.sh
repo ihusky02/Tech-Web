@@ -4,7 +4,7 @@
 #
 # Usage:
 #   techweb-launch.sh --url "https://example.com" [--profile default] [--webapp-id ytmusic] [--title "YouTube Music"] [--gpu auto|accelerated|safe_gles|software] [--scale 2.5] [--ua mobile|desktop]
-set -euo pipefail
+set -eu
 
 PATH="/usr/sbin:/sbin:${PATH}"
 export PATH
@@ -18,6 +18,9 @@ fi
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 DATA_DIR="${HOME}/.local/share/harbour-tech-web"
+if [ -f "${DATA_DIR}/runtime/engine/techweb-compositor.qml" ] && [ -f "${DATA_DIR}/runtime/engine/techweb-control-bridge.py" ]; then
+    SCRIPT_DIR="${DATA_DIR}/runtime/engine"
+fi
 ENGINE_DIR="${DATA_DIR}/engine"
 ROOTFS="${ENGINE_DIR}/rootfs"
 PROFILES_DIR="${DATA_DIR}/profiles"

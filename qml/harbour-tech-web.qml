@@ -222,6 +222,12 @@ ApplicationWindow {
                     }
                 })
                 appWindow.refreshSystemState()
+                call("techweb_backend.consume_start_page", [], function(pg) {
+                    if (pg === "updates") {
+                        pageStack.push(appWindow.pageUrl("pages/UpdatePage.qml"))
+                        appWindow.checkForUpdates(true)
+                    }
+                })
                 var q = appWindow._pendingCalls.slice()
                 appWindow._pendingCalls = []
                 for (var i = 0; i < q.length; i++) q[i]()
