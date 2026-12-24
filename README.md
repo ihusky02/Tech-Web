@@ -35,20 +35,27 @@ Built exclusively for Sailfish OS, **Tech-Web** (`harbour-tech-web`) is a modern
 
 ## Installation on Sailfish OS
 
-Install the Qt 5.15 Wayland compositor bridge from Sailfish OS Chum:
+1. Install the Qt 5.15 Wayland compositor bridge from **Sailfish OS:Chum** (run in Terminal on the phone):
 ```bash
-zypper install opt-qt5-qtwayland opt-qt5-qtdeclarative-tools
+devel-su zypper install opt-qt5-qtwayland opt-qt5-qtdeclarative-tools
 ```
 
-Then deploy Tech-Web from your computer over SSH (or locally with `devel-su ./install.sh`):
+2. Install Tech-Web directly on your Sailfish OS phone (recommended):
 ```bash
 git clone https://github.com/ihusky02/Tech-Web.git
 cd Tech-Web
-chmod +x install.sh
-./install.sh root@192.168.100.121
+devel-su sh install.sh
 ```
 
-Open **Tech-Web** from the Sailfish OS App Grid and tap **Install Chromium engine**.
+Or deploy from a computer over SSH (USB `192.168.2.15` or Wi-Fi):
+```bash
+git clone https://github.com/ihusky02/Tech-Web.git
+cd Tech-Web
+sh install.sh defaultuser@192.168.2.15
+```
+*(Always use `defaultuser@` — or `nemo@` on older upgraded devices — rather than `root@`, because Sailfish OS disables direct root password SSH login by default. The installer automatically elevates with `devel-su` on the device.)*
+
+3. Open **Tech-Web** from the Sailfish OS App Grid and tap **Install Chromium engine**.
 
 ## Chrome Sync Companion Extension
 

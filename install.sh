@@ -3,28 +3,53 @@
 # install.sh - Install Tech-Web (harbour-tech-web) on Sailfish OS
 #
 # Usage:
-#   From PC over SSH:   ./install.sh root@192.168.100.121
-#   Directly on phone:  devel-su ./install.sh
-set -euo pipefail
+#   Directly on phone:  devel-su sh install.sh   (or simply: sh install.sh)
+#   From PC over SSH:   sh install.sh defaultuser@192.168.2.15
+set -eu
 
 APP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 APP_NAME="harbour-tech-web"
 
 if [ $# -ge 1 ] && [ "$1" != "--local" ]; then
     REMOTE="$1"
+    case "$REMOTE" in
+        *@*) ;;
+        *)   REMOTE="defaultuser@${REMOTE}" ;;
+    esac
+
+    REMOTE_USER="${REMOTE%@*}"
+    CTRL_SOCK="/tmp/${APP_NAME}-ssh-$$.sock"
+    SSH_OPTS="-o ControlMaster=auto -o ControlPersist=60 -o ControlPath=${CTRL_SOCK}"
+
+    cleanup_ssh() {
+        ssh -o ControlPath="${CTRL_SOCK}" -O exit "$REMOTE" >/dev/null 2>&1 || true
+        rm -f "${CTRL_SOCK}" 2>/dev/null || true
+    }
+    trap cleanup_ssh EXIT INT TERM
+
     echo "[1/3] Uploading Tech-Web to ${REMOTE}..."
-    ssh "$REMOTE" "rm -rf /tmp/${APP_NAME}-install && mkdir -p /tmp/${APP_NAME}-install"
     tar -cf - --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' -C "${APP_DIR}" . \
-        | ssh "$REMOTE" "tar -xf - -C /tmp/${APP_NAME}-install"
+        | ssh ${SSH_OPTS} "$REMOTE" "rm -rf /tmp/${APP_NAME}-install && mkdir -p /tmp/${APP_NAME}-install && tar -xf - -C /tmp/${APP_NAME}-install"
+
     echo "[2/3] Running installer on device..."
-    ssh "$REMOTE" "chmod +x /tmp/${APP_NAME}-install/install.sh && /tmp/${APP_NAME}-install/install.sh --local"
+    if [ "$REMOTE_USER" = "root" ]; then
+        ssh ${SSH_OPTS} "$REMOTE" "sh /tmp/${APP_NAME}-install/install.sh --local"
+    else
+        echo "      (Enter your Sailfish OS Developer Mode password when prompted by devel-su)"
+        ssh -t ${SSH_OPTS} "$REMOTE" "devel-su sh /tmp/${APP_NAME}-install/install.sh --local"
+    fi
+
     echo "[3/3] Cleaning up temporary files..."
-    ssh "$REMOTE" "rm -rf /tmp/${APP_NAME}-install"
+    ssh ${SSH_OPTS} "$REMOTE" "rm -rf /tmp/${APP_NAME}-install" >/dev/null 2>&1 || true
     exit 0
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "ERROR: Please run as root (devel-su ./install.sh)" >&2
+    if command -v devel-su >/dev/null 2>&1; then
+        echo "Elevating with devel-su (enter your Sailfish OS Developer Mode password)..."
+        exec devel-su sh "$0" --local
+    fi
+    echo "ERROR: Please run as root (devel-su sh install.sh)" >&2
     exit 1
 fi
 
@@ -48,7 +73,7 @@ fi
 if [ -x /opt/qt5/bin/qmlscene ]; then
     ln -sf /opt/qt5/bin/qmlscene "/usr/bin/${APP_NAME}-view"
 else
-    echo "NOTE: /opt/qt5/bin/qmlscene not found. On official Sailfish OS devices (Jolla C2, Xperia 10 II-V, XA2), install opt-qt5-qtwayland from SailfishOS:Chum."
+    echo "NOTE: /opt/qt5/bin/qmlscene not found. On official Sailfish OS devices (Jolla C2, Xperia 10 II-V, XA2), install opt-qt5-qtwayland and opt-qt5-qtdeclarative-tools from SailfishOS:Chum."
 fi
 
 for sz in 86 108 128 172; do
