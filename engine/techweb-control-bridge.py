@@ -320,21 +320,10 @@ class RendererPowerManager:
         return False
 
     def sleep_renderers(self) -> Dict[str, Any]:
-        with self._lock:
-            if not self._enabled:
-                return {"ok": True, "frozenCount": 0, "skipped": "disabled"}
-            tree_pids, renderers = self._collect_techweb_tree()
-            if self._has_active_audio(tree_pids):
-                return {"ok": True, "frozenCount": 0, "skipped": "audio_playing"}
-            frozen = 0
-            for pid in renderers:
-                try:
-                    os.kill(pid, signal.SIGSTOP)
-                    self._frozen_pids.add(pid)
-                    frozen += 1
-                except OSError:
-                    pass
-            return {"ok": True, "frozenCount": frozen, "skipped": ""}
+        # Disabled: SIGSTOP on Chromium renderers can deadlock Mojo IPC / Wayland frame commits
+        # when returning from Sailfish OS wl-shell cover/lockscreen. Background throttling is
+        # handled safely by Chromium's native IntensiveWakeUpThrottling instead.
+        return {"ok": True, "frozenCount": 0, "skipped": "native_throttling"}
 
     def wake_renderers(self) -> Dict[str, Any]:
         with self._lock:

@@ -143,9 +143,10 @@ render_scale = 2 if ui_scale >= 2 else 1
 dip_w = max(320, int(round(w / ui_scale)))
 dip_h = max(480, int(round(h / ui_scale)))
 ram_mb = int(cfg.get("ramTotalMb", 4096))
-ram_avail = int(cfg.get("ramAvailMb", 1500))
-renderer_limit = 2 if (ram_mb < 3500 or ram_avail < 1800) else (3 if ram_mb < 6000 else 5)
-js_heap = 256 if (ram_mb < 3500 or ram_avail < 1800) else (384 if ram_mb < 6000 else 512)
+renderer_limit = 2 if ram_mb < 3500 else (3 if ram_mb < 6000 else 5)
+# V8 max-old-space-size is a ceiling (not pre-allocated); base on total RAM so heavy modern sites
+# never hit artificial 256 MB V8 OOM crashes when another app temporarily uses memory.
+js_heap = 512 if ram_mb < 3500 else (768 if ram_mb < 6000 else 1024)
 print(f"RESOLVED_GPU={shlex.quote(gpu)}")
 print(f"RESOLVED_SCALE={shlex.quote(scale)}")
 print(f"RESOLVED_UI_SCALE={ui_scale}")
@@ -409,7 +410,7 @@ run_chromium_once() {
         "--ozone-platform=wayland" \
         "--lang=${RESOLVED_BCP47}" \
         "--accept-lang=${RESOLVED_ACCEPT_LANGS}" \
-        "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService,IntensiveWakeUpThrottling" \
+        "--enable-features=UseOzonePlatform,OverlayScrollbar,MediaSessionService,IntensiveWakeUpThrottling,QuickIntensiveWakeUpThrottlingAfterLoading" \
         "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,OnDeviceModel,SitePerProcess,IsolateOrigins" \
         "--process-per-site" \
         "--disable-background-networking" \

@@ -187,30 +187,9 @@ WaylandCompositor {
         var s = Math.max(1, compositor.uiScale)
         var w = Math.max(320, Math.round(hostWin.width / s))
         var h = Math.max(240, Math.round(hostWin.viewportHeight / s))
-        activeToplevel.sendFullscreen(Qt.size(w, h))
-    }
-
-    Timer {
-        id: bgPowerSleepTimer
-        interval: 12000
-        repeat: false
-        onTriggered: {
-            if (!Qt.application.active) {
-                compositor.bridgeRequest("POST", "/power/sleep", {}, null)
-            }
-        }
-    }
-
-    Connections {
-        target: Qt.application
-        onActiveChanged: {
-            if (Qt.application.active) {
-                bgPowerSleepTimer.stop()
-                compositor.bridgeRequest("POST", "/power/wake", {}, null)
-            } else {
-                bgPowerSleepTimer.restart()
-            }
-        }
+        // Use Maximized (not Fullscreen) with Chromium --app= so the viewport fills the screen
+        // edge-to-edge without triggering Chromium's "Press Esc to exit full screen" banner.
+        activeToplevel.sendMaximized(Qt.size(w, h))
     }
 
     Component.onDestruction: {
@@ -1787,14 +1766,15 @@ WaylandCompositor {
                     var scaledW = c.width * inv
                     var scaledH = c.height * inv
                     var hasContent = !c.surface || c.surface.hasContent
-                    // Ignore full-viewport subsurfaces and hide Chromium's desktop fullscreen-exit toast ("Press Esc")
-                    var isToast = scaledW > surfaceContainer.width && scaledH <= 80
+                    // Ignore full-viewport subsurfaces and hide any desktop fullscreen-exit toast ("Press Esc")
+                    var isToast = scaledW >= 240 && scaledH > 0 && scaledH <= 80 && c.y <= 140
                     if (isToast) {
                         c.visible = false
                         continue
                     }
+                    // Only treat real modal/permission dialogs (not tiny status bubbles/tooltips) as interactive bubbles
                     var isFloatingBubble = c.visible && hasContent && !isToast
-                        && scaledW > 20 && scaledH > 60
+                        && scaledW >= 180 && scaledH >= 110
                         && (scaledW < surfaceContainer.width * 0.95 || scaledH < surfaceContainer.height * 0.95)
                     if (isFloatingBubble) {
                         if (c.x < 4) {
@@ -1898,6 +1878,10 @@ WaylandCompositor {
                 destroy()
             }
         }
+    }
+
+    XdgDecorationManagerV1 {
+        preferredMode: XdgToplevel.ServerSideDecoration
     }
 
     XdgShell {
