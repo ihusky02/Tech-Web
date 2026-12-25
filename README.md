@@ -32,6 +32,14 @@ Built exclusively for Sailfish OS, **Tech-Web** (`harbour-tech-web`) is a modern
 - **Adaptive Hardware, GPU & Screen Profiler:** Inspects the device's GPU (`Adreno` / `KGSL` / `DRM` / `Vulkan`), RAM tier, and display resolution to pick optimal DPI scaling, 2× Retina rendering with hardware GPU upscaling for smooth scrolling, multi-threaded rasterization, and automatic crash fallback.
 - **End-to-End Encrypted Google Drive Sync + Chrome MV3 Companion:** Combines a local **AES-256-GCM + PBKDF2-SHA256** (600,000 iterations, OWASP-compliant, backward-compatible with legacy 250k vaults) encrypted password vault and bookmark store with a Manifest V3 Chrome extension in [`chrome-extension/`](chrome-extension/) syncing via your private Google Drive `appDataFolder`, plus Chrome CSV password import.
 - **GitHub Releases Auto-Updater (Stable & Alpha Channels):** Checks `ihusky02/Tech-Web` (or `ihusky02/Tech-Web-alpha` when opted into the Alpha channel) for new version tags, verifies SHA-256 checksums, and atomically updates the QML, Python, and engine scripts without root.
+- **Unified Sailfish OS Settings (`Settings → System → TechApps`):** Automatically deploys the shared, pluggable **TechApps** System Settings hub (complete with a custom Ambience-aware Sailfish Silica microchip icon) and registers Tech-Web's dedicated settings page for GPU mode, UI scaling, User-Agent, Widevine DRM, default site permissions, and update channel.
+
+## Unified Sailfish OS Settings (`Settings → System → TechApps`)
+
+All apps in the Tech suite share a single, modular Sailfish OS System Settings hub instead of cluttering Settings with separate top-level entries for each application.
+
+- **Works regardless of installation order:** Whichever Tech app you install first (**Tech-Web**, **Tech-Calendar**, **Tech-Music**, or future Tech apps), its installer automatically deploys the shared **Settings → System → TechApps** hub (`HUB_VERSION`-guarded so older packages never downgrade a newer hub).
+- **Automatic plug-in registration:** Every Tech app registers its own drop-in manifest and dedicated Silica settings page inside `/usr/share/techapps-settings/apps.d/`. Installing another Tech app automatically plugs it into the same **TechApps** hub with its own card, version badge, live status summary, and app-specific settings page.
 
 ## Installation on Sailfish OS
 
