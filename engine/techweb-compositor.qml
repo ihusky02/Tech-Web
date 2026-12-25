@@ -236,6 +236,15 @@ WaylandCompositor {
         bridgeRequest("POST", "/open-updates", {}, null)
     }
 
+    function setUpdateChannel(ch) {
+        var target = (ch === "alpha") ? "alpha" : "stable"
+        compositor.updateChannel = target
+        compositor.updateAvailable = false
+        compositor.updateLatestVersion = ""
+        compositor.updateBannerDismissed = false
+        bridgeRequest("POST", "/update/channel", { channel: target }, null)
+    }
+
     function syncToplevelSize() {
         if (!activeToplevel || !activeShellItem || !activeShellItem.surface) return
         var s = Math.max(1, compositor.uiScale)
@@ -616,6 +625,62 @@ WaylandCompositor {
                                 MouseArea {
                                     anchors.fill: parent
                                     onClicked: compositor.openUpdatesPage()
+                                }
+                            }
+                        }
+
+                        // Update channel quick toggle (Stable <-> Alpha)
+                        Row {
+                            width: parent.width
+                            spacing: 6 * hostWin.s
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "Kanał:"
+                                color: "#7f9bc2"
+                                font.pixelSize: 11 * hostWin.s
+                                font.bold: true
+                            }
+
+                            Rectangle {
+                                width: (parent.width - 52 * hostWin.s) * 0.5
+                                height: 32 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: compositor.updateChannel !== "alpha" ? "#0d2a3d" : "#132036"
+                                border.color: compositor.updateChannel !== "alpha" ? "#00e5ff" : "#223656"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "Stable"
+                                    color: compositor.updateChannel !== "alpha" ? "#00e5ff" : "#8fa8c8"
+                                    font.pixelSize: 11 * hostWin.s
+                                    font.bold: compositor.updateChannel !== "alpha"
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.setUpdateChannel("stable")
+                                }
+                            }
+
+                            Rectangle {
+                                width: (parent.width - 52 * hostWin.s) * 0.5
+                                height: 32 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: compositor.updateChannel === "alpha" ? "#2e1f0d" : "#132036"
+                                border.color: compositor.updateChannel === "alpha" ? "#ffaa33" : "#223656"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "Alpha"
+                                    color: compositor.updateChannel === "alpha" ? "#ffaa33" : "#8fa8c8"
+                                    font.pixelSize: 11 * hostWin.s
+                                    font.bold: compositor.updateChannel === "alpha"
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.setUpdateChannel("alpha")
                                 }
                             }
                         }

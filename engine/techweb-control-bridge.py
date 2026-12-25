@@ -377,9 +377,33 @@ class ControlState:
             return (nums[0], nums[1], nums[2], 0, pre_nums[0] if pre_nums else 0)
         return (nums[0], nums[1], nums[2], 1, 0)
 
-    def _update_check_worker(self) -> None:
+    def set_update_channel(self, channel: str) -> Dict[str, Any]:
+        ch = "alpha" if str(channel or "").strip().lower() == "alpha" else "stable"
+        data_dir = Path.home() / ".local" / "share" / "harbour-tech-web"
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            (data_dir / "update_channel").write_text(ch + "\n", encoding="utf-8")
+            meta = data_dir / "update_check.json"
+            if meta.is_file():
+                meta.unlink()
+        except OSError:
+            pass
+        with self.lock:
+            self._upd_cached = {
+                "ok": True,
+                "hasUpdate": False,
+                "currentVersion": str(self._upd_cached.get("currentVersion") or ""),
+                "latestVersion": "",
+                "channel": ch,
+            }
+            self._notify_ui_locked()
+        threading.Thread(target=self._update_check_worker, args=(0.0,), daemon=True).start()
+        return {"ok": True, "channel": ch}
+
+    def _update_check_worker(self, delay: float = 3.5) -> None:
         """One-shot lightweight background GitHub check so the browser drawer shows available updates."""
-        time.sleep(3.5)
+        if delay > 0:
+            time.sleep(delay)
         try:
             data_dir = Path.home() / ".local" / "share" / "harbour-tech-web"
             cur = ""
@@ -418,7 +442,8 @@ class ControlState:
                 rel = raw_data if isinstance(raw_data, dict) else {}
             tag = str(rel.get("tag_name") or "").strip()
             latest = tag.lstrip("vV") if tag else cur
-            has_upd = bool(tag) and (self._parse_ver(tag) > self._parse_ver(cur))
+            ch_switch = bool(tag) and (("-alpha" in cur.lower()) != (channel == "alpha")) and (latest != cur.lstrip("vV"))
+            has_upd = bool(tag) and ((self._parse_ver(tag) > self._parse_ver(cur)) or ch_switch)
             with self.lock:
                 self._upd_cached = {
                     "ok": True,
@@ -855,6 +880,9 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 self._send_json(power.sleep_renderers())
             elif path == "/power/wake":
                 self._send_json(power.wake_renderers())
+            elif path == "/update/channel":
+                ch = str(body.get("channel") or "stable")
+                self._send_json(ctrl.set_update_channel(ch))
             elif path in ("/open-settings", "/open-updates"):
                 try:
                     env = _sailfish_session_env()

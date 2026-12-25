@@ -50,6 +50,45 @@ class TestTechWebUpdater(unittest.TestCase):
         self.assertGreater(tw._parse_ver("v0.2.5-alpha.4"), tw._parse_ver("0.2.5-alpha.3"))
         self.assertGreater(tw._parse_ver("v0.2.5"), tw._parse_ver("0.2.5-alpha.4"))
 
+    def test_bidirectional_channel_switch_evaluation(self) -> None:
+        # Alpha -> Stable upgrade
+        has_upd, ch_sw = tw._evaluate_update("0.2.5-alpha.5", "v0.2.5", "stable")
+        self.assertTrue(has_upd)
+        self.assertTrue(ch_sw)
+
+        # Stable -> Alpha switch even when alpha semver is lower than stable
+        has_upd2, ch_sw2 = tw._evaluate_update("0.2.6", "v0.2.5-alpha.5", "alpha")
+        self.assertTrue(has_upd2)
+        self.assertTrue(ch_sw2)
+
+        # Same channel, already up to date
+        has_upd3, ch_sw3 = tw._evaluate_update("0.2.6", "v0.2.6", "stable")
+        self.assertFalse(has_upd3)
+        self.assertFalse(ch_sw3)
+
+    def test_set_update_channel_persists_and_clears_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orig_dir = tw.USER_DATA_DIR
+            orig_ch = tw.UPDATE_CHANNEL_FILE
+            orig_meta = tw.UPDATE_META_FILE
+            tw.USER_DATA_DIR = Path(td)
+            tw.UPDATE_CHANNEL_FILE = Path(td) / "update_channel"
+            tw.UPDATE_META_FILE = Path(td) / "update_check.json"
+            tw.UPDATE_META_FILE.write_text('{"lastCheck": 9999999999}', encoding="utf-8")
+            try:
+                res_s = tw.set_update_channel("stable")
+                self.assertEqual(res_s["channel"], "stable")
+                self.assertEqual(res_s["repo"], "ihusky02/Tech-Web")
+                self.assertFalse(tw.UPDATE_META_FILE.exists())
+
+                res_a = tw.set_update_channel("alpha")
+                self.assertEqual(res_a["channel"], "alpha")
+                self.assertEqual(res_a["repo"], "ihusky02/Tech-Web-alpha")
+            finally:
+                tw.USER_DATA_DIR = orig_dir
+                tw.UPDATE_CHANNEL_FILE = orig_ch
+                tw.UPDATE_META_FILE = orig_meta
+
 
 if __name__ == "__main__":
     unittest.main()

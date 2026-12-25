@@ -57,6 +57,7 @@ ApplicationWindow {
 
     // GitHub Auto-Updater state
     property bool updateAvailable: false
+    property bool updateIsChannelSwitch: false
     property string latestVersion: ""
     property string latestTag: ""
     property string latestNotes: ""
@@ -177,6 +178,7 @@ ApplicationWindow {
                 if (!res) return
                 if (res.currentVersion) appWindow.appVersion = res.currentVersion
                 appWindow.updateAvailable = !!res.hasUpdate
+                appWindow.updateIsChannelSwitch = !!res.channelSwitch
                 appWindow.latestVersion = res.latestVersion || appWindow.appVersion
                 appWindow.latestTag = res.tag || ""
                 appWindow.latestNotes = res.notes || ""
@@ -185,6 +187,11 @@ ApplicationWindow {
                 if (res.htmlUrl) appWindow.latestHtmlUrl = res.htmlUrl
                 if (!res.ok) {
                     appWindow.updateStatusText = appWindow.trFmt("update_check_failed", { err: res.error || "network" })
+                } else if (res.channelSwitch) {
+                    appWindow.updateStatusText = appWindow.trFmt("channel_switch_available", {
+                        channel: (res.channel === "alpha" ? "Alpha" : "Stable"),
+                        ver: res.latestVersion
+                    })
                 } else if (res.hasUpdate) {
                     appWindow.updateStatusText = appWindow.trFmt("new_version_available", { ver: res.latestVersion })
                 } else {

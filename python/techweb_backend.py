@@ -257,6 +257,19 @@ def _parse_ver(v: str) -> Tuple[int, int, int, int, int]:
     return (nums[0], nums[1], nums[2], 1, 0)
 
 
+def _evaluate_update(cur: str, tag: str, channel: str) -> Tuple[bool, bool]:
+    """Return (has_update, is_channel_switch) supporting both upgrades and Stable<->Alpha switching."""
+    if not tag:
+        return False, False
+    cur_clean = (cur or "").strip().lstrip("vV")
+    tag_clean = tag.strip().lstrip("vV")
+    cur_is_alpha = "-alpha" in cur_clean.lower()
+    target_is_alpha = (str(channel or "").strip().lower() == "alpha")
+    channel_switch = (cur_is_alpha != target_is_alpha) and (tag_clean != cur_clean)
+    has_upd = (_parse_ver(tag_clean) > _parse_ver(cur_clean)) or channel_switch
+    return has_upd, channel_switch
+
+
 def get_update_channel() -> Dict[str, str]:
     ch = "alpha" if "-alpha" in get_current_version().lower() else "stable"
     try:
@@ -1470,10 +1483,11 @@ def check_update(force: bool = True) -> None:
                     sha_url = url
 
             _save_check_timestamp(tag)
-            has_upd = bool(tag) and (_parse_ver(tag) > _parse_ver(cur))
+            has_upd, ch_switch = _evaluate_update(cur, tag, channel)
             _emit("updateCheckFinished", {
                 "ok": True,
                 "hasUpdate": has_upd,
+                "channelSwitch": ch_switch,
                 "currentVersion": cur,
                 "latestVersion": tag.lstrip("vV") if tag else cur,
                 "tag": tag,

@@ -14,22 +14,25 @@ Page {
             if (res && res.channel) {
                 updatePage.activeChannel = res.channel
                 updatePage.activeRepo = res.repo || "ihusky02/Tech-Web"
-                channelCombo.currentIndex = (res.channel === "alpha") ? 1 : 0
             }
         })
     }
 
     function switchChannel(ch) {
-        appWindow.callBackend("set_update_channel", [ch], function(res) {
+        var target = (ch === "alpha") ? "alpha" : "stable"
+        updatePage.activeChannel = target
+        updatePage.activeRepo = (target === "alpha") ? "ihusky02/Tech-Web-alpha" : "ihusky02/Tech-Web"
+        appWindow.callBackend("set_update_channel", [target], function(res) {
             if (res && res.channel) {
                 updatePage.activeChannel = res.channel
                 updatePage.activeRepo = res.repo
-                appWindow.updateAvailable = false
-                appWindow.latestNotes = ""
-                appWindow.latestDownloadUrl = ""
-                appWindow.updateStatusText = ""
-                appWindow.checkForUpdates(true)
             }
+            appWindow.updateAvailable = false
+            appWindow.updateIsChannelSwitch = false
+            appWindow.latestNotes = ""
+            appWindow.latestDownloadUrl = ""
+            appWindow.updateStatusText = ""
+            appWindow.checkForUpdates(true)
         })
     }
 
@@ -61,24 +64,24 @@ Page {
             }
 
             DetailItem {
+                label: appWindow.tr("update_channel")
+                value: updatePage.activeChannel === "alpha" ? "Alpha" : "Stable"
+            }
+
+            DetailItem {
                 label: appWindow.tr("github_repo")
                 value: updatePage.activeRepo
             }
 
-            ComboBox {
-                id: channelCombo
-                label: "Channel"
-                currentIndex: updatePage.activeChannel === "alpha" ? 1 : 0
-                menu: ContextMenu {
-                    MenuItem {
-                        text: "Stable (ihusky02/Tech-Web)"
-                        onClicked: updatePage.switchChannel("stable")
-                    }
-                    MenuItem {
-                        text: "Alpha (ihusky02/Tech-Web-alpha)"
-                        onClicked: updatePage.switchChannel("alpha")
-                    }
-                }
+            TextSwitch {
+                id: alphaChannelSwitch
+                text: appWindow.tr("alpha_channel_switch")
+                description: updatePage.activeChannel === "alpha"
+                             ? appWindow.tr("channel_desc_alpha")
+                             : appWindow.tr("channel_desc_stable")
+                checked: updatePage.activeChannel === "alpha"
+                automaticCheck: false
+                onClicked: updatePage.switchChannel(updatePage.activeChannel === "alpha" ? "stable" : "alpha")
             }
 
             DetailItem {
@@ -129,7 +132,9 @@ Page {
                 visible: appWindow.updateAvailable && appWindow.latestDownloadUrl.length > 0
                 anchors.horizontalCenter: parent.horizontalCenter
                 enabled: !appWindow.updateInstalling
-                text: appWindow.trFmt("download_and_install", { ver: appWindow.latestVersion })
+                text: appWindow.updateIsChannelSwitch
+                      ? appWindow.trFmt("switch_and_install", { ver: appWindow.latestVersion })
+                      : appWindow.trFmt("download_and_install", { ver: appWindow.latestVersion })
                 onClicked: appWindow.installLatestUpdate()
             }
 
