@@ -53,7 +53,23 @@ if [ -z "$LATEST_DIR" ]; then
     exit 1
 fi
 TARBALL="${TMP_DIR}/debian-rootfs.tar.xz"
+SUMS_FILE="${TMP_DIR}/SHA256SUMS"
 curl -fsSL --retry 3 --connect-timeout 20 -o "$TARBALL" "${IMG_BASE}/${LATEST_DIR}rootfs.tar.xz"
+curl -fsSL --retry 3 --connect-timeout 20 -o "$SUMS_FILE" "${IMG_BASE}/${LATEST_DIR}SHA256SUMS"
+
+stage "verifying_rootfs" "Verifying Debian rootfs SHA-256 checksum..."
+EXPECTED_SHA256="$(awk '$2 == "rootfs.tar.xz" || $2 == "*rootfs.tar.xz" {print $1; exit}' "$SUMS_FILE")"
+if ! printf '%s' "$EXPECTED_SHA256" | grep -qE '^[0-9a-fA-F]{64}$'; then
+    echo "ERROR: Could not parse valid SHA-256 checksum for rootfs.tar.xz from SHA256SUMS." >&2
+    rm -f "$TARBALL"
+    exit 1
+fi
+ACTUAL_SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
+if [ "$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')" != "$(printf '%s' "$ACTUAL_SHA256" | tr 'A-F' 'a-f')" ]; then
+    echo "ERROR: SHA-256 mismatch for rootfs.tar.xz (expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256})." >&2
+    rm -f "$TARBALL"
+    exit 1
+fi
 
 stage "extracting" "Extracting base runtime into user storage..."
 unshare -U -r ${UNSHARE_EXTRA} tar -xf "$TARBALL" -C "${ROOTFS}.new" --exclude='dev/*'

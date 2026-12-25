@@ -81,7 +81,9 @@ CRASH_STATE_FILE = USER_DATA_DIR / "gpu_crash_count"
 APPS_DESKTOP_DIR = Path.home() / ".local" / "share" / "applications"
 
 GDRIVE_SYNC_FILENAME = "techweb-sync-v1.enc"
-PBKDF2_ITERATIONS = 250_000
+PBKDF2_ITERATIONS = 600_000
+PBKDF2_MIN_ITERATIONS = 100_000
+PBKDF2_MAX_ITERATIONS = 5_000_000
 
 # In-memory unlocked vault state (master password is NEVER written to disk)
 _VAULT_LOCK = threading.Lock()
@@ -455,6 +457,8 @@ def decrypt_envelope(env: Dict[str, Any], master_password: str) -> Any:
     if not isinstance(env, dict) or env.get("v") != 1:
         raise ValueError("Unsupported encrypted envelope version")
     iterations = int(env.get("iter") or PBKDF2_ITERATIONS)
+    if iterations < PBKDF2_MIN_ITERATIONS or iterations > PBKDF2_MAX_ITERATIONS:
+        raise ValueError(f"Unsupported PBKDF2 iteration count: {iterations}")
     salt = base64.b64decode(env["salt"])
     iv = base64.b64decode(env["iv"])
     ct = base64.b64decode(env["ct"])

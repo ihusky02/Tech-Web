@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // crypto.js - Web Crypto AES-256-GCM + PBKDF2-SHA256 wire-compatible with Tech-Web Python backend
 
-const PBKDF2_ITERATIONS = 250000;
+const PBKDF2_ITERATIONS = 600000;
+const PBKDF2_MIN_ITERATIONS = 100000;
+const PBKDF2_MAX_ITERATIONS = 5000000;
 
 function toBase64(bytes) {
   let bin = "";
@@ -67,7 +69,11 @@ export async function decryptEnvelope(env, masterPassword) {
   combined.set(ct, 0);
   combined.set(tag, ct.length);
 
-  const key = await deriveKey(masterPassword, salt, env.iter || PBKDF2_ITERATIONS);
+  const iterations = Number(env.iter || PBKDF2_ITERATIONS);
+  if (!Number.isInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS || iterations > PBKDF2_MAX_ITERATIONS) {
+    throw new Error(`Unsupported PBKDF2 iteration count: ${iterations}`);
+  }
+  const key = await deriveKey(masterPassword, salt, iterations);
   const plainBuf = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv, tagLength: 128 },
     key,
