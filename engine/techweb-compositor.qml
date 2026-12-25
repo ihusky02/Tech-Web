@@ -189,6 +189,16 @@ WaylandCompositor {
         }
     }
 
+    function submitWebInput() {
+        addressSheetOpen = false
+        webInputOpen = false
+        drawerOpen = false
+        lastWebInputFocused = false
+        // Send Enter with atomic deferred blur inside content.js so /blur can never
+        // race ahead of Enter or tear down Google's mobile search overlay before submit.
+        bridgeRequest("POST", "/key", { "key": "Enter", "blurAfter": true }, null)
+    }
+
     function consumePendingOtp() {
         if (!pendingOtpCode) return
         pendingOtpCode = ""
@@ -229,8 +239,14 @@ WaylandCompositor {
     function syncToplevelSize() {
         if (!activeToplevel || !activeShellItem || !activeShellItem.surface) return
         var s = Math.max(1, compositor.uiScale)
-        var w = Math.max(320, Math.round(hostWin.width / s))
-        var h = Math.max(240, Math.round(hostWin.viewportHeight / s))
+        var r = Math.max(1, compositor.renderScale)
+        var baseW = Math.max(320, Math.round(hostWin.width / s))
+        var maxW = Math.max(baseW, Math.round(hostWin.width / r))
+        // Chromium --kiosk enforces a 500 DIP minimum width on TYPE_NORMAL windows.
+        // Request a deterministic, strictly bounded width (500..maxW) and proportional
+        // height so rendered pixels stay 1:1 square with zero feedback resize loops.
+        var w = Math.min(maxW, Math.max(500, baseW))
+        var h = Math.max(240, Math.round(hostWin.viewportHeight * (w / Math.max(1, hostWin.width))))
         // Fullscreen paired with Chromium --kiosk keeps single-tab and multi-tab views
         // completely free of desktop tab strip, URL/bookmarks bars, min/max/close buttons,
         // and Chromium's "Press Esc to exit full screen" bubble.
@@ -298,6 +314,19 @@ WaylandCompositor {
                 height - navBarHeight - (compositor.webInputOpen ? (inputDockHeight + keyboardHeight) : 0)
             )
 
+            readonly property real baseLogicalW: Math.min(
+                Math.max(320, hostWin.width / Math.max(1, compositor.renderScale)),
+                Math.max(500, hostWin.width / hostWin.s)
+            )
+            readonly property real baseLogicalH: Math.max(
+                240,
+                hostWin.viewportHeight * (baseLogicalW / Math.max(1, hostWin.width))
+            )
+            readonly property real activeSurfW: (compositor.activeShellItem && compositor.activeShellItem.surfW >= 320 && compositor.activeShellItem.surfW <= hostWin.width)
+                ? compositor.activeShellItem.surfW : baseLogicalW
+            readonly property real activeSurfH: (compositor.activeShellItem && compositor.activeShellItem.surfH >= 240 && compositor.activeShellItem.surfH <= hostWin.height)
+                ? compositor.activeShellItem.surfH : baseLogicalH
+
             onViewportHeightChanged: resizeDebounce.restart()
             onWidthChanged: resizeDebounce.restart()
 
@@ -308,7 +337,9 @@ WaylandCompositor {
                 onTriggered: compositor.syncToplevelSize()
             }
 
-            // 1. Web content viewport — scaled cleanly by uiScale so touch maps 1:1 to logical DIPs
+            // 1. Web content viewport — sized to the Wayland surface's exact logical DIPs and
+            // scaled via QQuickItem transform so Qt Quick maps raw wl_touch coordinates 1:1 even
+            // when Chromium clamps window width (e.g. 500 DIPs in --kiosk) or during resizes.
             Item {
                 id: viewportClip
                 anchors.top: parent.top
@@ -319,18 +350,26 @@ WaylandCompositor {
 
                 Item {
                     id: surfaceContainer
-                    width: Math.max(320, hostWin.width / hostWin.s)
-                    height: Math.max(240, hostWin.viewportHeight / hostWin.s)
-                    scale: hostWin.s
-                    transformOrigin: Item.TopLeft
+                    width: hostWin.activeSurfW
+                    height: hostWin.activeSurfH
+                    transform: Scale {
+                        origin.x: 0
+                        origin.y: 0
+                        xScale: hostWin.width / Math.max(1, surfaceContainer.width)
+                        yScale: hostWin.viewportHeight / Math.max(1, surfaceContainer.height)
+                    }
                 }
 
                 Item {
                     id: popupContainer
                     width: surfaceContainer.width
                     height: surfaceContainer.height
-                    scale: surfaceContainer.scale
-                    transformOrigin: Item.TopLeft
+                    transform: Scale {
+                        origin.x: 0
+                        origin.y: 0
+                        xScale: hostWin.width / Math.max(1, popupContainer.width)
+                        yScale: hostWin.viewportHeight / Math.max(1, popupContainer.height)
+                    }
                     z: 10
                 }
 
@@ -905,8 +944,7 @@ WaylandCompositor {
                                 if (touchKeyboardLoader.item) {
                                     touchKeyboardLoader.item.doSubmit()
                                 } else {
-                                    compositor.bridgeRequest("POST", "/key", { "key": "Enter" }, null)
-                                    compositor.closeAllOverlays()
+                                    compositor.submitWebInput()
                                 }
                             }
                         }
@@ -1496,8 +1534,7 @@ WaylandCompositor {
                     if (compositor.addressSheetOpen) {
                         compositor.navigateTo(urlInput.text)
                     } else if (compositor.webInputOpen) {
-                        compositor.bridgeRequest("POST", "/key", { "key": "Enter" }, null)
-                        compositor.closeAllOverlays()
+                        compositor.submitWebInput()
                     }
                 }
 
@@ -1968,7 +2005,20 @@ WaylandCompositor {
             id: shellItem
             property var toplevelObj: null
             property bool hasBubbleSubsurface: false
-            anchors.fill: parent
+            readonly property real surfW: (surface && surface.destinationSize && surface.destinationSize.width > 0)
+                ? surface.destinationSize.width
+                : ((surface && surface.bufferSize.width > 0)
+                    ? (surface.bufferSize.width / Math.max(1, surface.bufferScale))
+                    : 0)
+            readonly property real surfH: (surface && surface.destinationSize && surface.destinationSize.height > 0)
+                ? surface.destinationSize.height
+                : ((surface && surface.bufferSize.height > 0)
+                    ? (surface.bufferSize.height / Math.max(1, surface.bufferScale))
+                    : 0)
+            x: 0
+            y: 0
+            width: surfW >= 320 ? surfW : hostWin.baseLogicalW
+            height: surfH >= 240 ? surfH : hostWin.baseLogicalH
             smooth: true
             sizeFollowsSurface: false
             inputEventsEnabled: true

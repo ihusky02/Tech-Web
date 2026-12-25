@@ -834,7 +834,14 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 self._send_json({"ok": True})
             elif path == "/key":
                 power.wake_renderers()
-                ctrl.push_command({"action": "key", "key": str(body.get("key") or "Enter")})
+                blur_after = bool(body.get("blurAfter"))
+                ctrl.push_command({
+                    "action": "key",
+                    "key": str(body.get("key") or "Enter"),
+                    "blurAfter": blur_after,
+                })
+                if blur_after:
+                    ctrl.update_focus({"focused": False, "placeholder": "", "isPassword": False})
                 self._send_json({"ok": True})
             elif path == "/blur":
                 ctrl.push_command({"action": "blur"})

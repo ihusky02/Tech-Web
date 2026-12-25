@@ -143,8 +143,11 @@ h = int(cfg.get("screenHeight", h_arg) or h_arg)
 ui_scale = max(1, min(4, int(round(float(scale)))))
 # Render Chromium at 2x Retina on 3x+ HiDPI screens (2.25x faster software raster + hardware Adreno upscale)
 render_scale = 2 if ui_scale >= 2 else 1
-dip_w = max(320, int(round(w / ui_scale)))
-dip_h = max(480, int(round(h / ui_scale)))
+# Chromium --kiosk (TYPE_NORMAL) enforces a 500 DIP minimum window width; start with
+# matching aspect ratio (minus bottom 56 DIP nav bar) so initial paint has zero stretch.
+dip_w = max(500, int(round(w / ui_scale)))
+vp_px = max(240 * ui_scale, h - 56 * ui_scale)
+dip_h = max(480, int(round(vp_px * (dip_w / max(1, w)))))
 ram_mb = int(cfg.get("ramTotalMb", 4096))
 renderer_limit = 2 if ram_mb < 3500 else (3 if ram_mb < 6000 else 5)
 # V8 max-old-space-size is a ceiling (not pre-allocated); base on total RAM so heavy modern sites

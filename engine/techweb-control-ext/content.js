@@ -111,24 +111,135 @@
     }
   }
 
-  function sendEnterTo(el) {
+  function isSearchLikeTextarea(el) {
+    if (!el || el.tagName !== "TEXTAREA") return false;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const ekh = (el.getAttribute("enterkeyhint") || "").toLowerCase();
+    const name = (el.name || "").toLowerCase();
+    const typeAttr = (el.getAttribute("type") || "").toLowerCase();
+    if (role === "combobox" || role === "searchbox" || ekh === "search" || ekh === "go" || ekh === "send" || typeAttr === "search") {
+      return true;
+    }
+    if (name === "q" || name === "query" || name === "search") return true;
+    const form = el.form || (el.closest ? el.closest("form") : null);
+    if (form && ((form.getAttribute("role") || "").toLowerCase() === "search" || /\/search\b/i.test(form.getAttribute("action") || ""))) {
+      return true;
+    }
+    return false;
+  }
+
+  function findSubmitButton(root) {
+    const scope = root || document;
+    const candidates = scope.querySelectorAll(
+      "#identifierNext button, #passwordNext button, button[type='submit'], input[type='submit'], button[aria-label*='Szukaj' i], button[aria-label*='Search' i]"
+    );
+    for (let i = 0; i < candidates.length; i++) {
+      const btn = candidates[i];
+      if (!btn || btn.disabled) continue;
+      if ((btn.getAttribute("role") || "").toLowerCase() === "link") continue;
+      const cs = window.getComputedStyle ? window.getComputedStyle(btn) : null;
+      if (cs && (cs.display === "none" || cs.visibility === "hidden")) continue;
+      if (btn.offsetParent === null && (!cs || cs.position !== "fixed")) continue;
+      return btn;
+    }
+    return null;
+  }
+
+  function sendEnterTo(el, blurAfter) {
     if (!el) return;
     try { el.focus(); } catch (e) {}
+    const startHref = String(location.href || "");
+
+    const finishBlur = () => {
+      if (!blurAfter) return;
+      setTimeout(() => {
+        try {
+          if (el && el.isConnected && typeof el.blur === "function") el.blur();
+        } catch (e) {}
+        lastFocusedEl = null;
+        lastStateKey = "0||0";
+      }, 260);
+    };
+
     const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
-    el.dispatchEvent(new KeyboardEvent("keydown", opts));
+    const kdOk = el.dispatchEvent(new KeyboardEvent("keydown", opts));
     el.dispatchEvent(new KeyboardEvent("keypress", opts));
     el.dispatchEvent(new KeyboardEvent("keyup", opts));
-    if (el.form && typeof el.form.requestSubmit === "function") {
-      try { el.form.requestSubmit(); return; } catch (e) {}
+
+    // Multiline prose textareas (e.g. forum replies) should insert a newline unless they are search boxes
+    if (el.tagName === "TEXTAREA" && !isSearchLikeTextarea(el)) {
+      if (kdOk) insertTextInto(el, "\n");
+      finishBlur();
+      return;
     }
-    if (el.form && typeof el.form.submit === "function") {
-      try { el.form.submit(); return; } catch (e) {}
+
+    const form = el.form
+      || (el.closest ? el.closest("form") : null)
+      || (isSearchLikeTextarea(el) ? document.querySelector("form#tsf, form[role='search'], form[action='/search']") : null);
+
+    if (form) {
+      let submitSawEvent = false;
+      let submitPrevented = false;
+      let navigating = false;
+      const trackSubmit = (ev) => {
+        if (ev.target === form) {
+          submitSawEvent = true;
+          if (ev.defaultPrevented) submitPrevented = true;
+        }
+      };
+      const markNav = () => { navigating = true; };
+      form.addEventListener("submit", trackSubmit, false);
+      window.addEventListener("submit", trackSubmit, false);
+      window.addEventListener("beforeunload", markNav, { once: true });
+      window.addEventListener("pagehide", markNav, { once: true });
+      try {
+        if (typeof form.requestSubmit === "function") {
+          form.requestSubmit();
+        } else {
+          const ev = new Event("submit", { bubbles: true, cancelable: true });
+          form.dispatchEvent(ev);
+          if (!ev.defaultPrevented) {
+            HTMLFormElement.prototype.submit.call(form);
+          }
+        }
+      } catch (e) {
+        submitPrevented = true;
+      } finally {
+        form.removeEventListener("submit", trackSubmit, false);
+        window.removeEventListener("submit", trackSubmit, false);
+      }
+
+      // Google mobile (<form id="tsf" action="/search" data-submitfalse="q"> with <textarea name="q">)
+      // intercepts requestSubmit() with preventDefault() / stopPropagation() without throwing.
+      // Fall back to native form.submit() if the page did not navigate and the field has non-empty text.
+      const hasAction = !!(form.getAttribute("action") || "").trim();
+      const hasVal = typeof el.value === "string" ? el.value.trim().length > 0 : true;
+      if ((submitPrevented || !submitSawEvent) && hasAction && hasVal) {
+        setTimeout(() => {
+          window.removeEventListener("beforeunload", markNav);
+          window.removeEventListener("pagehide", markNav);
+          if (!navigating && String(location.href || "") === startHref && form.isConnected) {
+            try {
+              HTMLFormElement.prototype.submit.call(form);
+            } catch (e) {}
+          }
+        }, 120);
+      } else {
+        setTimeout(() => {
+          window.removeEventListener("beforeunload", markNav);
+          window.removeEventListener("pagehide", markNav);
+        }, 250);
+      }
+      finishBlur();
+      return;
     }
+
     // Support Google Sign-In and SPA forms without native <form> submit
-    const nextBtn = document.querySelector("#identifierNext button, #passwordNext button, button[type='submit']");
+    const nextBtn = findSubmitButton(document);
     if (nextBtn && typeof nextBtn.click === "function") {
       try { nextBtn.click(); } catch (e) {}
     }
+    finishBlur();
   }
 
   function sendBackspaceTo(el) {
@@ -277,10 +388,10 @@
     if (!el) return;
     if (cmd.action === "text") {
       if (cmd.text) insertTextInto(el, cmd.text);
-      if (cmd.enter) sendEnterTo(el);
+      if (cmd.enter) sendEnterTo(el, !!cmd.blurAfter);
     } else if (cmd.action === "key") {
       if (cmd.key === "Backspace") sendBackspaceTo(el);
-      else if (cmd.key === "Enter") sendEnterTo(el);
+      else if (cmd.key === "Enter") sendEnterTo(el, !!cmd.blurAfter);
       else if (cmd.key === "Tab") focusNextField(el);
     } else if (cmd.action === "blur") {
       if (typeof el.blur === "function") el.blur();
