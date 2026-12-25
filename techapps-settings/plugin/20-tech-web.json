@@ -1,0 +1,11 @@
+{
+    "id": "tech-web",
+    "order": 20,
+    "name": "Tech-Web",
+    "package": "harbour-tech-web",
+    "accent": "#00e5ff",
+    "page": "TechWebSettingsPage.qml",
+    "helper": "techweb_settings_helper",
+    "summary_fn": "get_summary",
+    "defaultSummary": "Adaptive Chromium Ozone-Wayland"
+}
