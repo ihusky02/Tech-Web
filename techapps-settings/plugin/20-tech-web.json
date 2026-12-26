@@ -1,5 +1,6 @@
 {
     "id": "tech-web",
+    "appId": "tech.web.com.pl",
     "order": 20,
     "name": "Tech-Web",
     "package": "harbour-tech-web",
