@@ -5,8 +5,32 @@ importScripts("config.js");
 const BRIDGE = (typeof TECHWEB_BRIDGE_URL === "string" && TECHWEB_BRIDGE_URL)
   ? TECHWEB_BRIDGE_URL
   : "http://127.0.0.1:19223";
+const IS_CHILD = (typeof TECHWEB_IS_CHILD === "boolean") ? TECHWEB_IS_CHILD : false;
+const BLOCK_INTERNAL = (typeof TECHWEB_BLOCK_INTERNAL === "boolean") ? TECHWEB_BLOCK_INTERNAL : true;
+const HOME_URL = (typeof TECHWEB_HOME_URL === "string" && TECHWEB_HOME_URL)
+  ? TECHWEB_HOME_URL
+  : "https://www.google.com";
+
+const BLOCKED_INTERNAL_PREFIXES = [
+  "chrome://settings",
+  "chrome://extensions",
+  "chrome://flags",
+  "chrome://policy",
+  "chrome://inspect",
+  "chrome://net-internals",
+  "chrome://chrome-urls",
+  "chrome-extension://",
+  "view-source:"
+];
 
 let polling = false;
+const lastLoggedUrlByTab = new Map();
+
+function isBlockedInternalUrl(u) {
+  if (!IS_CHILD || !BLOCK_INTERNAL || !u) return false;
+  const low = String(u).trim().toLowerCase();
+  return BLOCKED_INTERNAL_PREFIXES.some((p) => low.startsWith(p));
+}
 
 async function postJson(path, body) {
   try {
@@ -69,7 +93,7 @@ async function executeCommand(cmd) {
         if (tab) await chrome.tabs.reload(tab.id);
         break;
       case "newtab": {
-        const opts = { url: cmd.url || "https://duckduckgo.com", active: true };
+        const opts = { url: cmd.url || HOME_URL, active: true };
         if (tab && typeof tab.windowId === "number") {
           opts.windowId = tab.windowId;
         }
@@ -77,7 +101,7 @@ async function executeCommand(cmd) {
         break;
       }
       case "openapp": {
-        const targetUrl = String(cmd.url || "https://duckduckgo.com");
+        const targetUrl = String(cmd.url || HOME_URL);
         let targetHost = "";
         try {
           targetHost = new URL(targetUrl).hostname.replace(/^www\./, "").toLowerCase();
@@ -166,7 +190,33 @@ async function pollLoop() {
   }
 }
 
-chrome.tabs.onUpdated.addListener((_id, info) => {
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  const curUrl = String(info.url || (tab && tab.url) || "");
+  if (IS_CHILD && curUrl) {
+    if (isBlockedInternalUrl(curUrl)) {
+      postJson("/ext/bypass", { context: "internal_page", details: curUrl });
+      postJson("/ext/visit", {
+        url: curUrl,
+        title: "Blocked internal page",
+        status: "blocked",
+        reason: "internal_url_blocked"
+      });
+      chrome.tabs.update(tabId, { url: HOME_URL }).catch(() => {});
+      return;
+    }
+    if ((info.status === "complete" || info.url) && /^https?:\/\//i.test(curUrl)) {
+      const prev = lastLoggedUrlByTab.get(tabId) || "";
+      if (info.status === "complete" || curUrl !== prev) {
+        lastLoggedUrlByTab.set(tabId, curUrl);
+        postJson("/ext/visit", {
+          url: curUrl,
+          title: String((tab && tab.title) || ""),
+          status: "allowed",
+          reason: ""
+        });
+      }
+    }
+  }
   if (info.url) postJson("/ext/calendar", { hasEvent: false });
   if (info.status || info.title || info.url) pushTabsState();
 });
@@ -175,7 +225,10 @@ chrome.tabs.onActivated.addListener(() => {
   pushTabsState();
 });
 chrome.tabs.onCreated.addListener(() => pushTabsState());
-chrome.tabs.onRemoved.addListener(() => pushTabsState());
+chrome.tabs.onRemoved.addListener((tabId) => {
+  lastLoggedUrlByTab.delete(tabId);
+  pushTabsState();
+});
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
@@ -195,6 +248,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
     } else {
       postJson("/ext/calendar", { hasEvent: false });
+    }
+  } else if (msg.type === "longpress_action") {
+    if (sender && sender.tab && sender.tab.active === false) return;
+    if (msg.url) {
+      postJson("/ext/longpress", {
+        url: String(msg.url || ""),
+        title: String(msg.title || ""),
+        isLink: !!msg.isLink
+      });
     }
   } else if (msg.type === "nav") {
     executeCommand({ action: msg.dir === "forward" ? "forward" : "back" });

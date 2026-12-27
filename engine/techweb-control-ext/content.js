@@ -387,6 +387,8 @@
     }
     if (!el) return;
     if (cmd.action === "text") {
+      const bs = Math.min(128, Math.max(0, Number(cmd.backspaces || 0) | 0));
+      for (let i = 0; i < bs; i++) sendBackspaceTo(el);
       if (cmd.text) insertTextInto(el, cmd.text);
       if (cmd.enter) sendEnterTo(el, !!cmd.blurAfter);
     } else if (cmd.action === "key") {
@@ -928,4 +930,93 @@
       window.addEventListener("popstate", () => scheduleScan(600));
     })();
   }
+
+  // Long-press on webpage or link -> trigger native Tech-Web Page Actions (Copy / Add to Bookmarks)
+  try {
+    if (window === window.top) {
+      let lpTimer = null;
+      let lpStartX = 0;
+      let lpStartY = 0;
+      let lpFiredAt = 0;
+
+      function cancelLongPress() {
+        if (lpTimer) {
+          clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+      }
+
+      function findTargetLink(node) {
+        let cur = node;
+        for (let depth = 0; cur && depth < 8; depth++) {
+          if (cur.tagName && cur.tagName.toUpperCase() === "A" && cur.href) {
+            const href = String(cur.href || "").trim();
+            if (/^https?:\/\//i.test(href)) return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+
+      window.addEventListener("touchstart", (ev) => {
+        cancelLongPress();
+        if (!ev.touches || ev.touches.length !== 1) return;
+        const target = ev.target;
+        if (isEditable(target)) return;
+        const t = ev.touches[0];
+        lpStartX = t.clientX;
+        lpStartY = t.clientY;
+        lpTimer = setTimeout(() => {
+          lpTimer = null;
+          const selText = (window.getSelection ? String(window.getSelection() || "").trim() : "");
+          if (selText.length > 0) return;
+          const linkEl = findTargetLink(target);
+          const url = linkEl ? String(linkEl.href || "").trim() : String(location.href || "").trim();
+          if (!/^https?:\/\//i.test(url)) return;
+          let title = "";
+          if (linkEl) {
+            title = String(linkEl.innerText || linkEl.getAttribute("aria-label") || linkEl.title || "").replace(/\s+/g, " ").trim();
+          }
+          if (!title) {
+            title = String(document.title || "").replace(/\s+/g, " ").trim();
+          }
+          lpFiredAt = Date.now();
+          try {
+            chrome.runtime.sendMessage({
+              type: "longpress_action",
+              url: url.slice(0, 1000),
+              title: title.slice(0, 120),
+              isLink: !!linkEl
+            }).catch(() => {});
+          } catch (e) {}
+        }, 520);
+      }, { capture: true, passive: true });
+
+      window.addEventListener("touchmove", (ev) => {
+        if (!lpTimer || !ev.touches || !ev.touches.length) return;
+        const t = ev.touches[0];
+        if (Math.abs(t.clientX - lpStartX) > 14 || Math.abs(t.clientY - lpStartY) > 14) {
+          cancelLongPress();
+        }
+      }, { capture: true, passive: true });
+
+      window.addEventListener("touchend", cancelLongPress, { capture: true, passive: true });
+      window.addEventListener("touchcancel", cancelLongPress, { capture: true, passive: true });
+      window.addEventListener("scroll", cancelLongPress, { capture: true, passive: true });
+
+      window.addEventListener("contextmenu", (ev) => {
+        if (Date.now() - lpFiredAt < 700) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }, true);
+
+      window.addEventListener("click", (ev) => {
+        if (Date.now() - lpFiredAt < 450) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }, true);
+    }
+  } catch (e) {}
 })();

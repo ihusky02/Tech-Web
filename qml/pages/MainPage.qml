@@ -4,14 +4,10 @@ import Sailfish.Silica 1.0
 Page {
     id: mainPage
 
-    property var webapps: []
     property var bookmarks: []
     property string toastText: ""
 
     function reloadLists() {
-        appWindow.callBackend("list_webapps", [], function(res) {
-            if (res) mainPage.webapps = res
-        })
         appWindow.callBackend("list_bookmarks", [], function(res) {
             if (res) mainPage.bookmarks = res
         })
@@ -19,7 +15,7 @@ Page {
 
     function openEnteredUrl() {
         var txt = urlField.text.trim()
-        if (txt.length === 0) txt = "https://duckduckgo.com"
+        if (txt.length === 0) txt = appWindow.searchEngineHomeUrl || "https://www.google.com"
         urlField.focus = false
         appWindow.launchBrowserOrApp(txt, "", "Tech-Web", "")
     }
@@ -57,34 +53,50 @@ Page {
 
         PullDownMenu {
             MenuItem {
+                visible: !appWindow.parentalStatus.isChild
                 text: appWindow.updateAvailable
                       ? appWindow.trFmt("update_available_menu", { ver: appWindow.latestVersion })
                       : appWindow.tr("updates_and_about")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/UpdatePage.qml"))
             }
             MenuItem {
+                visible: !appWindow.parentalStatus.isChild
                 text: appWindow.tr("perm_menu")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/PermissionsPage.qml"))
             }
             MenuItem {
+                visible: !appWindow.parentalStatus.isChild
                 text: appWindow.tr("drm_menu")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/DrmPage.qml"))
             }
             MenuItem {
+                visible: !appWindow.parentalStatus.isChild
+                text: appWindow.trFmt("search_engine_menu", { name: appWindow.searchEngineName })
+                onClicked: pageStack.push(appWindow.pageUrl("pages/SearchEnginePage.qml"))
+            }
+            MenuItem {
+                visible: !appWindow.parentalStatus.isChild
                 text: appWindow.tr("graphics_profile")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/GraphicsProfilePage.qml"))
             }
             MenuItem {
+                visible: !appWindow.parentalStatus.isChild
                 text: appWindow.tr("google_sync")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/SyncPage.qml"))
             }
             MenuItem {
+                visible: !appWindow.parentalStatus.isChild
                 text: appWindow.tr("bookmarks_and_vault")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/BookmarksVaultPage.qml"))
             }
             MenuItem {
+                visible: !appWindow.parentalStatus.isChild
                 text: appWindow.tr("manage_webapps")
                 onClicked: pageStack.push(appWindow.pageUrl("pages/WebAppsPage.qml"))
+            }
+            MenuItem {
+                text: "TechApps → Tech-Web"
+                onClicked: appWindow.callBackend("open_techapps_settings", [], null)
             }
         }
 
@@ -97,21 +109,22 @@ Page {
                 title: "Tech-Web"
                 description: mainPage.toastText.length > 0
                              ? mainPage.toastText
-                             : (appWindow.updateAvailable
-                                ? appWindow.trFmt("update_banner", { ver: appWindow.latestVersion })
-                                : appWindow.tr("app_subtitle"))
+                             : (appWindow.parentalStatus.isChild
+                                ? appWindow.tr("profile_badge_child")
+                                : (appWindow.updateAvailable
+                                   ? appWindow.trFmt("update_banner", { ver: appWindow.latestVersion })
+                                   : appWindow.tr("app_subtitle")))
             }
 
-            // Compact clickable Engine & Hardware Status Pill
+            // Engine installer prompt (only visible when Chromium engine is missing or actively installing)
             BackgroundItem {
+                visible: !appWindow.engineInstalled || appWindow.engineInstalling
                 x: Theme.horizontalPageMargin
                 width: parent.width - Theme.horizontalPageMargin * 2
                 height: statusCol.height + Theme.paddingMedium * 2
                 onClicked: {
                     if (!appWindow.engineInstalled && !appWindow.engineInstalling) {
                         appWindow.startEngineInstall(false)
-                    } else {
-                        pageStack.push(appWindow.pageUrl("pages/GraphicsProfilePage.qml"))
                     }
                 }
 
@@ -120,9 +133,9 @@ Page {
                     radius: Theme.paddingMedium
                     color: parent.highlighted
                            ? Theme.rgba(Theme.highlightBackgroundColor, 0.28)
-                           : Theme.rgba(Theme.highlightBackgroundColor, appWindow.engineInstalled ? 0.13 : 0.24)
+                           : Theme.rgba(Theme.highlightBackgroundColor, 0.24)
                     border.width: 1
-                    border.color: appWindow.engineInstalled ? Theme.rgba("#00e5ff", 0.45) : Theme.rgba(Theme.highlightColor, 0.6)
+                    border.color: Theme.rgba(Theme.highlightColor, 0.6)
 
                     Column {
                         id: statusCol
@@ -139,23 +152,10 @@ Page {
                             width: parent.width
                             text: appWindow.engineInstalling
                                   ? appWindow.tr("engine_installing")
-                                  : (appWindow.engineInstalled
-                                     ? appWindow.trFmt("engine_ready", { ver: appWindow.engineVersion || "Chromium" })
-                                     : appWindow.tr("engine_missing"))
+                                  : appWindow.tr("engine_missing")
                             font.pixelSize: Theme.fontSizeSmall
                             font.bold: true
-                            color: appWindow.engineInstalled ? "#00e5ff" : Theme.primaryColor
-                            wrapMode: Text.Wrap
-                        }
-
-                        Label {
-                            width: parent.width
-                            text: (appWindow.hwProfile.gpuModel || "GPU") + " • "
-                                  + (appWindow.hwProfile.effectiveMode || "auto") + " • "
-                                  + (appWindow.hwProfile.screenWidth || 0) + "×" + (appWindow.hwProfile.screenHeight || 0)
-                                  + " (" + (appWindow.hwProfile.scaleFactor || 3.0) + "x)"
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            color: Theme.secondaryColor
+                            color: Theme.primaryColor
                             wrapMode: Text.Wrap
                         }
 
@@ -180,86 +180,6 @@ Page {
                             running: appWindow.engineInstalling
                             anchors.horizontalCenter: parent.horizontalCenter
                             size: BusyIndicatorSize.Small
-                        }
-                    }
-                }
-            }
-
-            SectionHeader {
-                text: appWindow.tr("webapps_section")
-            }
-
-            // Large Touch-First WebApps Grid (YouTube Music, YouTube, GitHub, etc.)
-            Grid {
-                x: Theme.horizontalPageMargin
-                width: parent.width - Theme.horizontalPageMargin * 2
-                columns: 2
-                spacing: Theme.paddingMedium
-
-                Repeater {
-                    model: mainPage.webapps
-                    delegate: BackgroundItem {
-                        width: (parent.width - Theme.paddingMedium) / 2
-                        height: Theme.itemSizeExtraLarge
-                        enabled: true
-
-                        onClicked: appWindow.launchBrowserOrApp(modelData.url, modelData.id, modelData.name, modelData.ua)
-
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: Theme.paddingMedium
-                            color: parent.highlighted
-                                   ? Theme.rgba(modelData.accent || "#00e5ff", 0.28)
-                                   : Theme.rgba(Theme.secondaryHighlightColor, 0.13)
-                            border.width: 1
-                            border.color: Theme.rgba(modelData.accent || "#00e5ff", 0.5)
-
-                            Column {
-                                anchors {
-                                    fill: parent
-                                    margins: Theme.paddingMedium
-                                }
-                                spacing: Theme.paddingSmall
-
-                                Row {
-                                    width: parent.width
-                                    spacing: Theme.paddingSmall
-
-                                    Rectangle {
-                                        width: Theme.iconSizeMedium
-                                        height: Theme.iconSizeMedium
-                                        radius: Theme.paddingSmall * 1.2
-                                        color: Theme.rgba(modelData.accent || "#00e5ff", 0.25)
-
-                                        Label {
-                                            anchors.centerIn: parent
-                                            text: modelData.badge || "</>"
-                                            font.pixelSize: Theme.fontSizeMedium
-                                            font.bold: true
-                                            color: modelData.accent || "#00e5ff"
-                                        }
-                                    }
-
-                                    Label {
-                                        width: parent.width - Theme.iconSizeMedium - Theme.paddingSmall
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: modelData.category || "PWA"
-                                        font.pixelSize: Theme.fontSizeTiny
-                                        color: Theme.secondaryColor
-                                        horizontalAlignment: Text.AlignRight
-                                        truncationMode: TruncationMode.Fade
-                                    }
-                                }
-
-                                Label {
-                                    width: parent.width
-                                    text: modelData.name || ""
-                                    font.pixelSize: Theme.fontSizeSmall
-                                    font.bold: true
-                                    color: Theme.primaryColor
-                                    truncationMode: TruncationMode.Fade
-                                }
-                            }
                         }
                     }
                 }
@@ -340,8 +260,9 @@ Page {
             }
             spacing: Theme.paddingSmall
 
-            // Quick One-Handed Navigation Chips
+            // Quick One-Handed Navigation Chips (hidden in Child mode to protect guardian vault/sync)
             Row {
+                visible: !appWindow.parentalStatus.isChild
                 width: parent.width
                 spacing: Theme.paddingSmall
 
@@ -372,7 +293,7 @@ Page {
                         color: parent.highlighted ? Theme.rgba("#00e5ff", 0.28) : Theme.rgba(Theme.highlightBackgroundColor, 0.14)
                         Label {
                             anchors.centerIn: parent
-                            text: "Sejf"
+                            text: appWindow.tr("chip_vault")
                             font.pixelSize: Theme.fontSizeExtraSmall
                             color: Theme.primaryColor
                         }

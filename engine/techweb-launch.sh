@@ -30,7 +30,7 @@ WIDEVINE_HOST="${ENGINE_DIR}/widevine"
 CRASH_STATE="${DATA_DIR}/gpu_crash_count"
 LOG_FILE="${DATA_DIR}/engine_last.log"
 
-URL="https://duckduckgo.com"
+URL=""
 URL_EXPLICIT="false"
 PROFILE_NAME="default"
 WEBAPP_ID=""
@@ -74,9 +74,64 @@ if [ ! -x "${ROOTFS}/usr/bin/chromium" ]; then
     exit 2
 fi
 
-# Share the default authenticated profile across Browser and WebApps (YouTube Music, YouTube,
-# Google Drive, etc.) so signing in to Google once works everywhere and avoids spawning extra
-# 750 MB Chromium instances.
+# Resolve configured default search engine home URL (Google is default)
+SEARCH_HOME_URL="https://www.google.com"
+eval "$(python3 - "$SETTINGS_JSON" << 'PY' 2>/dev/null || true
+import json, os, shlex, sys
+homes = {
+    "google": "https://www.google.com",
+    "duckduckgo": "https://duckduckgo.com",
+    "startpage": "https://www.startpage.com",
+    "brave": "https://search.brave.com",
+    "ecosia": "https://www.ecosia.org",
+    "qwant": "https://www.qwant.com",
+    "bing": "https://www.bing.com",
+}
+sfile = sys.argv[1]
+home = homes["google"]
+if os.path.isfile(sfile):
+    try:
+        s = json.load(open(sfile, "r", encoding="utf-8"))
+        eid = str(s.get("searchEngine") or "").strip().lower()
+        if eid in homes:
+            home = homes[eid]
+    except Exception:
+        pass
+print(f"SEARCH_HOME_URL={shlex.quote(home)}")
+PY
+)"
+if [ -z "$URL" ]; then
+    URL="$SEARCH_HOME_URL"
+fi
+
+# Enforce active Parental Control profile (child mode cannot be bypassed via --profile or WebApp shortcuts)
+IS_CHILD_BOOL="false"
+BLOCK_INTERNAL_BOOL="true"
+eval "$(python3 - "$DATA_DIR" "$PROFILE_NAME" << 'PY' 2>/dev/null || true
+import json, os, shlex, sys
+data_dir, req_prof = sys.argv[1:3]
+pol_path = os.path.join(data_dir, "parental_policy.json")
+prof = req_prof or "default"
+is_child = False
+block_internal = True
+if os.path.isfile(pol_path):
+    try:
+        pol = json.load(open(pol_path, "r", encoding="utf-8"))
+        if isinstance(pol, dict):
+            if pol.get("activeProfile") == "child":
+                prof = "child"
+                is_child = True
+            block_internal = bool(pol.get("blockInternalPages", True))
+    except Exception:
+        pass
+print(f"PROFILE_NAME={shlex.quote(prof)}")
+print(f"IS_CHILD_BOOL={'true' if is_child else 'false'}")
+print(f"BLOCK_INTERNAL_BOOL={'true' if block_internal else 'false'}")
+PY
+)"
+
+# Share the active profile's authenticated session across Browser and WebApps, while keeping
+# Adult (default) and Child (child) profiles strictly isolated on disk.
 USER_DATA_HOST="${PROFILES_DIR}/${PROFILE_NAME}"
 mkdir -p "$USER_DATA_HOST"
 
@@ -118,6 +173,7 @@ for item in (bcp47, lang, "en-US", "en"):
 accept_langs = ",".join(langs)
 lang_env = ":".join([f"{lang}_{region}" if region else lang, lang, "en_US", "en"])
 
+print(f"RESOLVED_UI_LANG={shlex.quote(lang)}")
 print(f"RESOLVED_BCP47={shlex.quote(bcp47)}")
 print(f"RESOLVED_ACCEPT_LANGS={shlex.quote(accept_langs)}")
 print(f"RESOLVED_POSIX_LOCALE={shlex.quote(posix_loc)}")
@@ -245,7 +301,8 @@ if [ -d "${SCRIPT_DIR}/techweb-control-ext" ]; then
     rm -rf "$EXT_DIR"
     mkdir -p "$EXT_DIR"
     cp -r "${SCRIPT_DIR}/techweb-control-ext/"* "$EXT_DIR/"
-    printf 'const TECHWEB_BRIDGE_URL = "http://127.0.0.1:%s";\n' "$BRIDGE_PORT" > "${EXT_DIR}/config.js"
+    printf 'const TECHWEB_BRIDGE_URL = "http://127.0.0.1:%s";\nconst TECHWEB_IS_CHILD = %s;\nconst TECHWEB_BLOCK_INTERNAL = %s;\nconst TECHWEB_HOME_URL = "%s";\n' \
+        "$BRIDGE_PORT" "$IS_CHILD_BOOL" "$BLOCK_INTERNAL_BOOL" "$SEARCH_HOME_URL" > "${EXT_DIR}/config.js"
     # Keep MV3 manifest version in sync with VERSION and invalidate stale Service Worker ScriptCache
     # whenever extension files change (never touches cookies, logins, bookmarks, or browsing history).
     python3 - "${EXT_DIR}" "${SCRIPT_DIR}/../VERSION" "${USER_DATA_HOST}" << 'PY' 2>/dev/null || true
@@ -370,7 +427,9 @@ for entry in os.listdir("/proc"):
         except Exception:
             pass
 PY
-    python3 "${SCRIPT_DIR}/techweb-control-bridge.py" "$BRIDGE_PORT" "$URL" "$TITLE" >>"$LOG_FILE" 2>&1 &
+    XDG_RUNTIME_DIR="${HOST_XDG_RT}" \
+    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${HOST_XDG_RT}/dbus/user_bus_socket}" \
+        python3 "${SCRIPT_DIR}/techweb-control-bridge.py" "$BRIDGE_PORT" "$URL" "$TITLE" "$PROFILE_NAME" >>"$LOG_FILE" 2>&1 &
     BRIDGE_PID=$!
 fi
 
@@ -380,17 +439,19 @@ if [ -x /usr/bin/harbour-tech-web-view ]; then
 fi
 
 if [ -x "$QML_VIEW_BIN" ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]; then
-    python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "false" "$TITLE" "$URL" << 'PY'
-import json, sys
-src, dst, sock, scale, rscale, bport, is_wa, title, url = sys.argv[1:10]
+    python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "false" "$TITLE" "$URL" "$IS_CHILD_BOOL" "$RESOLVED_UI_LANG" << 'PY'
+import json, re, sys
+src, dst, sock, scale, rscale, bport, is_wa, title, url, is_child, ui_lang = sys.argv[1:12]
 txt = open(src, "r", encoding="utf-8").read()
 txt = txt.replace('socketName: "wayland-techweb"', f'socketName: {json.dumps(sock)}')
 txt = txt.replace('property int uiScale: 3', f'property int uiScale: {int(scale)}')
 txt = txt.replace('property int renderScale: 2', f'property int renderScale: {int(rscale)}')
 txt = txt.replace('property int bridgePort: 19222', f'property int bridgePort: {int(bport)}')
 txt = txt.replace('property bool isWebApp: false', f'property bool isWebApp: {is_wa}')
+txt = txt.replace('property bool isChildProfile: false', f'property bool isChildProfile: {is_child}')
+txt = txt.replace('property string uiLang: "en"', f'property string uiLang: {json.dumps(ui_lang or "en")}')
 txt = txt.replace('property string initialTitle: "Tech-Web"', f'property string initialTitle: {json.dumps(title or "Tech-Web")}')
-txt = txt.replace('property string initialUrl: "https://duckduckgo.com"', f'property string initialUrl: {json.dumps(url)}')
+txt = re.sub(r'property string initialUrl: "[^"]*"', f'property string initialUrl: {json.dumps(url)}', txt, count=1)
 with open(dst, "w", encoding="utf-8") as f:
     f.write(txt)
 PY

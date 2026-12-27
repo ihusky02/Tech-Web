@@ -14,8 +14,26 @@ WaylandCompositor {
     property int renderScale: 2
     property int bridgePort: 19222
     property bool isWebApp: false
+    property bool isChildProfile: false
+    property string uiLang: "en"
     property string initialTitle: "Tech-Web"
-    property string initialUrl: "https://duckduckgo.com"
+    property string initialUrl: "https://www.google.com"
+
+    function t(plStr, enStr, deStr, frStr, esStr) {
+        var lang = String(uiLang || Qt.locale().name || "en").slice(0, 2).toLowerCase()
+        if (lang === "pl") return plStr
+        if (lang === "de" && deStr) return deStr
+        if (lang === "fr" && frStr) return frStr
+        if (lang === "es" && esStr) return esStr
+        return enStr
+    }
+
+    // 6-digit Guardian PIN modal state (for Child -> Adult switch inside browser shell)
+    property bool pinModalOpen: false
+    property string pinDigits: ""
+    property string pinErrorMsg: ""
+    property int pinLockoutSec: 0
+    property bool pinBusy: false
 
     // Live browser state synced from local CDP bridge
     property string currentUrl: initialUrl
@@ -24,12 +42,49 @@ WaylandCompositor {
     property bool canGoForward: false
     property var openTabs: []
     property var savedBookmarks: [
-        { "title": "Onet.pl", "url": "https://onet.pl" },
-        { "title": "YouTube Music", "url": "https://music.youtube.com" },
-        { "title": "DuckDuckGo", "url": "https://duckduckgo.com" },
-        { "title": "GitHub", "url": "https://github.com" },
-        { "title": "Wikipedia", "url": "https://pl.m.wikipedia.org" }
+        { "id": "bm_google", "title": "Google", "url": "https://www.google.com", "folder": "" },
+        { "id": "bm_ytm", "title": "YouTube Music", "url": "https://music.youtube.com", "folder": "" },
+        { "id": "bm_sfos", "title": "Sailfish OS Forum", "url": "https://forum.sailfishos.org", "folder": "" },
+        { "id": "bm_gh", "title": "GitHub", "url": "https://github.com", "folder": "" }
     ]
+    property var bookmarkFolders: []
+    property var rootBookmarks: savedBookmarks
+    property var folderBookmarks: ({})
+    property bool bookmarksReadOnly: false
+    property bool bookmarksSheetOpen: false
+    property string activeBookmarkFolder: ""
+    property string bmFormMode: ""
+    property string bmInputTarget: ""
+    property string bmFolderNameInput: ""
+    property string bmPageTitleInput: ""
+    property string bmPageUrlInput: ""
+    property string bmPageFolderChoice: ""
+    property var bmMoveTarget: null
+    property string bmStatusToast: ""
+    property bool bmPendingSaveAfterNewFolder: false
+
+    // Long-press Page Actions modal state (Copy / Add to Bookmarks)
+    property bool pageActionOpen: false
+    property string pageActionUrl: ""
+    property string pageActionTitle: ""
+    property string pageActionBookmarkId: ""
+    property int lastLongPressSeq: 0
+    property string quickToastText: ""
+
+    // Native Sailfish OS Maliit keyboard bridge state (replaces custom QML keyboard on Sailfish OS)
+    property bool nativeImAvailable: true
+    property bool nativeImVisible: false
+    property int nativeImHeight: 0
+    property int lastImEventSeq: 0
+    property bool urlReplaceOnNextType: false
+
+    onAddressSheetOpenChanged: syncNativeKeyboard()
+    onWebInputOpenChanged: syncNativeKeyboard()
+    onBmInputTargetChanged: syncNativeKeyboard()
+    onBookmarksSheetOpenChanged: {
+        if (!bookmarksSheetOpen) bmInputTarget = ""
+        syncNativeKeyboard()
+    }
 
     property var activeToplevel: null
     property var activeShellItem: null
@@ -129,6 +184,28 @@ WaylandCompositor {
             compositor.updateLatestVersion = String(upd.latestVersion || "")
             compositor.updateChannel = String(upd.channel || "stable")
         }
+        var lp = snap.longpress
+        if (lp && lp.ok && lp.seq && lp.seq > compositor.lastLongPressSeq) {
+            compositor.lastLongPressSeq = lp.seq
+            if (lp.url && !compositor.addressSheetOpen && !compositor.bookmarksSheetOpen && !compositor.pinModalOpen) {
+                compositor.openPageActionMenu(String(lp.url), String(lp.title || ""), "")
+            }
+        }
+        var im = snap.im
+        if (im && im.ok) {
+            compositor.nativeImAvailable = !!im.available
+            compositor.nativeImVisible = !!im.visible
+            compositor.nativeImHeight = Number(im.height || 0)
+            if (im.events && im.events.length > 0) {
+                for (var ei = 0; ei < im.events.length; ei++) {
+                    var ev = im.events[ei]
+                    if (ev && ev.seq && ev.seq > compositor.lastImEventSeq) {
+                        compositor.lastImEventSeq = ev.seq
+                        compositor.applyNativeImEvent(ev)
+                    }
+                }
+            }
+        }
     }
 
     function startUiEventLongPoll() {
@@ -163,10 +240,319 @@ WaylandCompositor {
         })
     }
 
+    function applyBookmarksData(res) {
+        if (!res || !res.ok) return
+        compositor.bookmarksReadOnly = !!res.readOnly
+        if (res.bookmarks) compositor.savedBookmarks = res.bookmarks
+        compositor.bookmarkFolders = res.folders || []
+        compositor.rootBookmarks = res.rootBookmarks || res.bookmarks || []
+        compositor.folderBookmarks = res.folderBookmarks || ({})
+        if (compositor.activeBookmarkFolder.length > 0 && !compositor.folderBookmarks[compositor.activeBookmarkFolder]) {
+            compositor.activeBookmarkFolder = ""
+        }
+    }
+
     function loadBookmarks() {
         bridgeRequest("GET", "/bookmarks", null, function(res) {
-            if (res && res.ok && res.bookmarks && res.bookmarks.length > 0) {
-                compositor.savedBookmarks = res.bookmarks
+            compositor.applyBookmarksData(res)
+        })
+    }
+
+    function showNativeIm(target, mode, text) {
+        bridgeRequest("POST", "/im/show", {
+            "target": target || "qml",
+            "mode": mode || "text",
+            "text": String(text || "")
+        }, function(res) {
+            if (res && res.available !== undefined) {
+                compositor.nativeImAvailable = !!res.available
+            }
+        })
+    }
+
+    function hideNativeIm() {
+        bridgeRequest("POST", "/im/hide", {}, null)
+    }
+
+    function syncNativeKeyboard() {
+        if (bookmarksSheetOpen && bmInputTarget.length > 0) {
+            var mode = (bmInputTarget === "pageUrl") ? "url" : "text"
+            var curTxt = (bmInputTarget === "folderName") ? bmFolderNameInput
+                       : (bmInputTarget === "pageTitle" ? bmPageTitleInput : bmPageUrlInput)
+            showNativeIm("qml", mode, curTxt)
+        } else if (addressSheetOpen) {
+            showNativeIm("qml", "url", urlInput.text)
+        } else if (webInputOpen) {
+            showNativeIm("web", activeFieldIsPassword ? "password" : "web", "")
+        } else {
+            hideNativeIm()
+        }
+    }
+
+    function applyNativeImEvent(ev) {
+        if (!ev || !ev.op) return
+        if (ev.op === "hide") {
+            if (webInputOpen) {
+                webInputOpen = false
+                lastWebInputFocused = false
+                bridgeRequest("POST", "/blur", {}, null)
+            }
+            if (bookmarksSheetOpen && bmInputTarget.length > 0) {
+                bmInputTarget = ""
+            }
+            return
+        }
+        if (ev.op === "text") {
+            var bs = Number(ev.backspaces || 0)
+            var ins = String(ev.text || "")
+            if (bookmarksSheetOpen && bmInputTarget.length > 0) {
+                if (bmInputTarget === "folderName") {
+                    if (bs > 0) bmFolderNameInput = bmFolderNameInput.slice(0, Math.max(0, bmFolderNameInput.length - bs))
+                    if (ins.length > 0) bmFolderNameInput = bmFolderNameInput + ins
+                } else if (bmInputTarget === "pageTitle") {
+                    if (bs > 0) bmPageTitleInput = bmPageTitleInput.slice(0, Math.max(0, bmPageTitleInput.length - bs))
+                    if (ins.length > 0) bmPageTitleInput = bmPageTitleInput + ins
+                } else if (bmInputTarget === "pageUrl") {
+                    if (bs > 0) bmPageUrlInput = bmPageUrlInput.slice(0, Math.max(0, bmPageUrlInput.length - bs))
+                    if (ins.length > 0) bmPageUrlInput = bmPageUrlInput + ins
+                }
+            } else if (addressSheetOpen) {
+                var cur = urlInput.text
+                if (urlReplaceOnNextType) {
+                    cur = ""
+                    urlReplaceOnNextType = false
+                }
+                if (bs > 0) cur = cur.slice(0, Math.max(0, cur.length - bs))
+                if (ins.length > 0) cur = cur + ins
+                urlInput.text = cur
+                urlInput.cursorPosition = urlInput.text.length
+            }
+        } else if (ev.op === "key") {
+            var k = String(ev.key || "")
+            if (k === "Backspace") {
+                if (bookmarksSheetOpen && bmInputTarget.length > 0) {
+                    if (bmInputTarget === "folderName" && bmFolderNameInput.length > 0) bmFolderNameInput = bmFolderNameInput.slice(0, -1)
+                    else if (bmInputTarget === "pageTitle" && bmPageTitleInput.length > 0) bmPageTitleInput = bmPageTitleInput.slice(0, -1)
+                    else if (bmInputTarget === "pageUrl" && bmPageUrlInput.length > 0) bmPageUrlInput = bmPageUrlInput.slice(0, -1)
+                } else if (addressSheetOpen) {
+                    if (urlReplaceOnNextType) {
+                        urlInput.text = ""
+                        urlReplaceOnNextType = false
+                    } else if (urlInput.text.length > 0) {
+                        urlInput.text = urlInput.text.slice(0, -1)
+                    }
+                }
+            } else if (k === "Enter") {
+                if (bookmarksSheetOpen && bmInputTarget.length > 0) {
+                    if (bmFormMode === "add_page" && bmInputTarget === "pageTitle" && bmPageUrlInput.trim().length === 0) {
+                        bmInputTarget = "pageUrl"
+                    } else {
+                        submitBookmarkForm()
+                    }
+                } else if (addressSheetOpen) {
+                    navigateTo(urlInput.text)
+                }
+            }
+        }
+    }
+
+    function showQuickToast(msg) {
+        compositor.quickToastText = String(msg || "")
+        quickToastTimer.restart()
+    }
+
+    function copyTextToClipboard(txt) {
+        var s = String(txt || "").trim()
+        if (!s) return
+        clipboardHelper.text = s
+        clipboardHelper.selectAll()
+        clipboardHelper.copy()
+        showQuickToast(compositor.t("📋 Skopiowano adres", "📋 Link copied", "📋 Link kopiert", "📋 Lien copié", "📋 Enlace copiado"))
+    }
+
+    function openPageActionMenu(url, title, bmId) {
+        var u = String(url || "").trim()
+        if (!u) return
+        drawerOpen = false
+        addressSheetOpen = false
+        webInputOpen = false
+        pinModalOpen = false
+        bookmarksSheetOpen = false
+        bmFormMode = ""
+        bmInputTarget = ""
+        pageActionUrl = u
+        pageActionTitle = String(title || "").trim() || displayHost(u)
+        pageActionBookmarkId = String(bmId || "")
+        pageActionOpen = true
+    }
+
+    function openBookmarkDestinationPicker(url, title) {
+        var u = String(url || "").trim()
+        if (!u) return
+        pageActionOpen = false
+        drawerOpen = false
+        addressSheetOpen = false
+        webInputOpen = false
+        pinModalOpen = false
+        activeBookmarkFolder = ""
+        bmPageUrlInput = u
+        bmPageTitleInput = String(title || "").trim() || displayHost(u)
+        bmPageFolderChoice = ""
+        bmMoveTarget = null
+        bmPendingSaveAfterNewFolder = false
+        bmInputTarget = ""
+        bmStatusToast = ""
+        bmFormMode = "save_target"
+        bookmarksSheetOpen = true
+        loadBookmarks()
+    }
+
+    function savePendingBookmarkToFolder(folderName) {
+        var u = String(bmPageUrlInput || "").trim()
+        if (!u) return
+        var ttl = String(bmPageTitleInput || "").trim() || displayHost(u)
+        var fld = String(folderName || "")
+        bridgeRequest("POST", "/bookmarks/add", {
+            "title": ttl,
+            "url": u,
+            "folder": fld
+        }, function(res) {
+            if (res && res.ok) {
+                compositor.applyBookmarksData(res)
+                compositor.bmFormMode = ""
+                compositor.bmInputTarget = ""
+                compositor.bmPendingSaveAfterNewFolder = false
+                compositor.activeBookmarkFolder = fld
+                compositor.bmStatusToast = fld.length > 0
+                    ? compositor.t("Dodano do folderu: " + fld, "Added to folder: " + fld)
+                    : compositor.t("Dodano jako osobną stronę", "Added as standalone page")
+            }
+        })
+    }
+
+    function openBookmarksManager() {
+        drawerOpen = false
+        addressSheetOpen = false
+        webInputOpen = false
+        pinModalOpen = false
+        pageActionOpen = false
+        activeBookmarkFolder = ""
+        bmFormMode = ""
+        bmInputTarget = ""
+        bmMoveTarget = null
+        bmPendingSaveAfterNewFolder = false
+        bmStatusToast = ""
+        bookmarksSheetOpen = true
+        loadBookmarks()
+    }
+
+    function openNewFolderForm() {
+        bmFormMode = "new_folder"
+        bmFolderNameInput = ""
+        bmInputTarget = "folderName"
+        bmPendingSaveAfterNewFolder = false
+        bmStatusToast = ""
+    }
+
+    function openAddPageForm() {
+        bmFormMode = "add_page"
+        bmPageTitleInput = ""
+        bmPageUrlInput = ""
+        bmPageFolderChoice = activeBookmarkFolder
+        bmInputTarget = "pageTitle"
+        bmStatusToast = ""
+    }
+
+    function bookmarkCurrentPage() {
+        var u = (currentUrl || "").trim()
+        if (!u) return
+        var ttl = (currentTitle || "").trim() || displayHost(u)
+        var targetFolder = activeBookmarkFolder
+        bridgeRequest("POST", "/bookmarks/add", {
+            "title": ttl,
+            "url": u,
+            "folder": targetFolder
+        }, function(res) {
+            if (res && res.ok) {
+                compositor.applyBookmarksData(res)
+                compositor.bmStatusToast = targetFolder.length > 0
+                    ? compositor.t("Dodano do folderu: " + targetFolder, "Added to folder: " + targetFolder)
+                    : compositor.t("Dodano stronę do zakładek", "Added page to bookmarks")
+            }
+        })
+    }
+
+    function submitBookmarkForm() {
+        if (bmFormMode === "new_folder") {
+            var fn = bmFolderNameInput.trim()
+            if (!fn) return
+            var shouldSaveTarget = bmPendingSaveAfterNewFolder
+            bridgeRequest("POST", "/bookmarks/folder/create", { "name": fn }, function(res) {
+                if (res && res.ok) {
+                    compositor.applyBookmarksData(res)
+                    compositor.bmFolderNameInput = ""
+                    if (shouldSaveTarget && compositor.bmPageUrlInput.trim().length > 0) {
+                        compositor.savePendingBookmarkToFolder(fn)
+                    } else {
+                        compositor.bmFormMode = ""
+                        compositor.bmInputTarget = ""
+                        compositor.bmPendingSaveAfterNewFolder = false
+                        compositor.bmStatusToast = compositor.t("Utworzono folder: " + fn, "Created folder: " + fn)
+                    }
+                }
+            })
+        } else if (bmFormMode === "add_page") {
+            var u = bmPageUrlInput.trim()
+            if (!u) return
+            var ttl = bmPageTitleInput.trim() || displayHost(u) || u
+            var fld = bmPageFolderChoice
+            bridgeRequest("POST", "/bookmarks/add", {
+                "title": ttl,
+                "url": u,
+                "folder": fld
+            }, function(res) {
+                if (res && res.ok) {
+                    compositor.applyBookmarksData(res)
+                    compositor.bmFormMode = ""
+                    compositor.bmInputTarget = ""
+                    compositor.bmPageTitleInput = ""
+                    compositor.bmPageUrlInput = ""
+                    compositor.bmStatusToast = compositor.t("Zapisano stronę", "Page saved")
+                }
+            })
+        }
+    }
+
+    function deleteBookmarkById(bmId) {
+        if (!bmId) return
+        bridgeRequest("POST", "/bookmarks/delete", { "id": bmId }, function(res) {
+            if (res && res.ok) {
+                compositor.applyBookmarksData(res)
+            }
+        })
+    }
+
+    function deleteFolderByName(folderName) {
+        if (!folderName) return
+        bridgeRequest("POST", "/bookmarks/folder/delete", { "name": folderName }, function(res) {
+            if (res && res.ok) {
+                compositor.activeBookmarkFolder = ""
+                compositor.applyBookmarksData(res)
+                compositor.bmStatusToast = compositor.t("Usunięto folder (strony przeniesiono do głównych)", "Folder deleted (pages moved to root)")
+            }
+        })
+    }
+
+    function moveBookmarkToFolder(bmId, targetFolder) {
+        if (!bmId) return
+        bridgeRequest("POST", "/bookmarks/move", { "id": bmId, "folder": targetFolder || "" }, function(res) {
+            if (res && res.ok) {
+                compositor.bmFormMode = ""
+                compositor.bmMoveTarget = null
+                compositor.applyBookmarksData(res)
+                compositor.bmStatusToast = targetFolder
+                    ? compositor.t("Przeniesiono do: " + targetFolder, "Moved to: " + targetFolder)
+                    : compositor.t("Przeniesiono na listę główną", "Moved to main list")
             }
         })
     }
@@ -177,6 +563,12 @@ WaylandCompositor {
         addressSheetOpen = false
         drawerOpen = false
         webInputOpen = false
+        bookmarksSheetOpen = false
+        pageActionOpen = false
+        bmFormMode = ""
+        bmInputTarget = ""
+        bmMoveTarget = null
+        bmPendingSaveAfterNewFolder = false
         bridgeRequest("POST", "/navigate", { "url": cleaned }, null)
     }
 
@@ -185,10 +577,82 @@ WaylandCompositor {
         addressSheetOpen = false
         webInputOpen = false
         drawerOpen = false
+        bookmarksSheetOpen = false
+        pageActionOpen = false
+        bmFormMode = ""
+        bmInputTarget = ""
+        bmMoveTarget = null
+        bmPendingSaveAfterNewFolder = false
+        pinModalOpen = false
+        pinDigits = ""
+        pinErrorMsg = ""
         if (wasWebInput) {
             lastWebInputFocused = false
             bridgeRequest("POST", "/blur", {}, null)
         }
+    }
+
+    function openGuardianPinModal() {
+        drawerOpen = false
+        addressSheetOpen = false
+        webInputOpen = false
+        pinDigits = ""
+        pinErrorMsg = ""
+        pinModalOpen = true
+        bridgeRequest("GET", "/parental/status", null, function(st) {
+            if (st && st.ok) {
+                compositor.pinLockoutSec = Number(st.lockedRemainingSec || 0)
+            }
+        })
+    }
+
+    function appendPinDigit(d) {
+        if (pinBusy || pinLockoutSec > 0 || pinDigits.length >= 6) return
+        pinErrorMsg = ""
+        pinDigits = pinDigits + String(d)
+        if (pinDigits.length === 6) {
+            submitGuardianPin()
+        }
+    }
+
+    function submitGuardianPin() {
+        if (pinBusy || pinDigits.length !== 6) return
+        pinBusy = true
+        var entered = pinDigits
+        bridgeRequest("POST", "/parental/switch", {
+            "target": "adult",
+            "pin": entered,
+            "context": "compositor_switch_to_adult",
+            "relaunch": true
+        }, function(res) {
+            compositor.pinBusy = false
+            compositor.pinDigits = ""
+            if (res && res.ok) {
+                compositor.pinModalOpen = false
+                compositor.bridgeRequest("POST", "/power/wake", {}, null)
+                Qt.quit()
+            } else {
+                var rem = Number((res && res.lockedRemainingSec) || 0)
+                compositor.pinLockoutSec = rem
+                if (rem > 0) {
+                    compositor.pinErrorMsg = compositor.t(
+                        "Blokada na " + rem + " s (zapisano w logach)",
+                        "Locked for " + rem + "s (logged)",
+                        "Gesperrt für " + rem + " s (protokolliert)",
+                        "Verrouillé pendant " + rem + " s (enregistré)",
+                        "Bloqueado " + rem + " s (registrado)"
+                    )
+                } else {
+                    compositor.pinErrorMsg = compositor.t(
+                        "Nieprawidłowy 6-cyfrowy PIN (zapisano próbę)",
+                        "Wrong 6-digit PIN (attempt logged)",
+                        "Falsche 6-stellige PIN (Versuch protokolliert)",
+                        "Code PIN incorrect (tentative enregistrée)",
+                        "PIN de 6 dígitos incorrecto (intento registrado)"
+                    )
+                }
+            }
+        })
     }
 
     function submitWebInput() {
@@ -279,6 +743,16 @@ WaylandCompositor {
         onTriggered: {
             hostWin.visible = true
             compositor.syncToplevelSize()
+        }
+    }
+
+    Timer {
+        id: pinLockoutTimer
+        interval: 1000
+        repeat: true
+        running: compositor.pinLockoutSec > 0
+        onTriggered: {
+            if (compositor.pinLockoutSec > 0) compositor.pinLockoutSec -= 1
         }
     }
 
@@ -421,15 +895,176 @@ WaylandCompositor {
                 }
             }
 
-            // 2. Dim scrim when drawer or address sheet is open
+            // Effective keyboard height: native Sailfish OS Maliit area when available, else fallback QML keyboard
+            readonly property real activeKeyboardHeight: (compositor.addressSheetOpen || compositor.webInputOpen || (compositor.bookmarksSheetOpen && compositor.bmInputTarget.length > 0))
+                ? (compositor.nativeImAvailable
+                    ? (compositor.nativeImHeight > 0
+                        ? compositor.nativeImHeight
+                        : (compositor.nativeImVisible ? Math.round(hostWin.height * 0.34) : Math.round(hostWin.height * 0.33)))
+                    : touchKeyboardLoader.height)
+                : 0
+
+            // Hidden clipboard helper (native Qt5 Wayland clipboard write without external binaries)
+            TextEdit {
+                id: clipboardHelper
+                visible: false
+                width: 0
+                height: 0
+            }
+
+            Timer {
+                id: quickToastTimer
+                interval: 2200
+                repeat: false
+                onTriggered: compositor.quickToastText = ""
+            }
+
+            // 2. Dim scrim when drawer, bookmarks, page actions, address sheet or Guardian PIN modal is open
             Rectangle {
                 anchors.fill: parent
                 z: 40
                 color: "#99050912"
-                visible: compositor.addressSheetOpen || compositor.drawerOpen
+                visible: compositor.addressSheetOpen || compositor.drawerOpen || compositor.pinModalOpen || compositor.bookmarksSheetOpen || compositor.pageActionOpen
                 MouseArea {
                     anchors.fill: parent
                     onClicked: compositor.closeAllOverlays()
+                }
+            }
+
+            // 2b. Built-in 6-Digit Guardian PIN Keypad Modal (for Child -> Adult switch)
+            Rectangle {
+                id: guardianPinModal
+                z: 95
+                visible: compositor.pinModalOpen
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 28 * hostWin.s, 330 * hostWin.s)
+                height: pinModalCol.implicitHeight + 32 * hostWin.s
+                radius: 18 * hostWin.s
+                color: "#0e1a2f"
+                border.color: "#2ee59d"
+                border.width: Math.max(2, Math.round(hostWin.s * 0.6))
+
+                Column {
+                    id: pinModalCol
+                    anchors {
+                        left: parent.left
+                        right: parent.right
+                        verticalCenter: parent.verticalCenter
+                        margins: 16 * hostWin.s
+                    }
+                    spacing: 12 * hostWin.s
+
+                    Text {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        text: compositor.t(
+                            "🔒 PIN Opiekuna (6 cyfr)",
+                            "🔒 Guardian PIN (6 digits)",
+                            "🔒 Eltern-PIN (6 Ziffern)",
+                            "🔒 Code PIN parental (6 chiffres)",
+                            "🔒 PIN de tutor (6 dígitos)"
+                        )
+                        color: "#2ee59d"
+                        font.pixelSize: 16 * hostWin.s
+                        font.bold: true
+                    }
+
+                    Text {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        text: compositor.pinLockoutSec > 0
+                              ? compositor.t(
+                                  "Blokada czasowa: " + compositor.pinLockoutSec + " s",
+                                  "Locked out: " + compositor.pinLockoutSec + "s",
+                                  "Zeitsperre: " + compositor.pinLockoutSec + " s",
+                                  "Verrouillage : " + compositor.pinLockoutSec + " s",
+                                  "Bloqueo temporal: " + compositor.pinLockoutSec + " s"
+                                )
+                              : compositor.t(
+                                  "Wpisz PIN, aby przełączyć na profil Dorosły",
+                                  "Enter PIN to switch to Adult profile",
+                                  "PIN eingeben für Erwachsenenprofil",
+                                  "Entrez le PIN pour passer en profil Adulte",
+                                  "Introduce el PIN para pasar al perfil Adulto"
+                                )
+                        color: compositor.pinLockoutSec > 0 ? "#ff6b81" : "#9db8de"
+                        font.pixelSize: 12 * hostWin.s
+                        wrapMode: Text.Wrap
+                    }
+
+                    // 6 PIN dot indicators
+                    Row {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        spacing: 10 * hostWin.s
+                        Repeater {
+                            model: 6
+                            delegate: Rectangle {
+                                width: 14 * hostWin.s
+                                height: 14 * hostWin.s
+                                radius: 7 * hostWin.s
+                                color: index < compositor.pinDigits.length ? "#2ee59d" : "#1c2e4d"
+                                border.color: "#38527a"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.4))
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: compositor.pinErrorMsg.length > 0
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        text: compositor.pinErrorMsg
+                        color: "#ff6b81"
+                        font.pixelSize: 12 * hostWin.s
+                        wrapMode: Text.Wrap
+                    }
+
+                    // Numeric keypad 1..9, Cancel, 0, Backspace
+                    Grid {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        columns: 3
+                        spacing: 8 * hostWin.s
+
+                        Repeater {
+                            model: ["1","2","3","4","5","6","7","8","9","✕","0","⌫"]
+                            delegate: Rectangle {
+                                width: 78 * hostWin.s
+                                height: 48 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: pkMa.pressed
+                                       ? "#2ee59d"
+                                       : (modelData === "✕" ? "#2b1925" : "#172742")
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: modelData
+                                    color: pkMa.pressed
+                                           ? "#06111f"
+                                           : (modelData === "✕" ? "#ff6b81" : "#eef5ff")
+                                    font.pixelSize: 18 * hostWin.s
+                                    font.bold: true
+                                }
+
+                                MouseArea {
+                                    id: pkMa
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        if (modelData === "✕") {
+                                            compositor.pinModalOpen = false
+                                            compositor.pinDigits = ""
+                                            compositor.pinErrorMsg = ""
+                                        } else if (modelData === "⌫") {
+                                            if (compositor.pinDigits.length > 0) {
+                                                compositor.pinDigits = compositor.pinDigits.slice(0, -1)
+                                            }
+                                        } else {
+                                            compositor.appendPinDigit(modelData)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -493,7 +1128,7 @@ WaylandCompositor {
                                 color: "#172742"
                                 Text {
                                     anchors.centerIn: parent
-                                    text: "+ Karta"
+                                    text: compositor.t("+ Karta", "+ Tab", "+ Tab", "+ Onglet", "+ Pestaña")
                                     color: "#00e5ff"
                                     font.pixelSize: 12 * hostWin.s
                                     font.bold: true
@@ -502,7 +1137,7 @@ WaylandCompositor {
                                     anchors.fill: parent
                                     onClicked: {
                                         compositor.drawerOpen = false
-                                        compositor.bridgeRequest("POST", "/newtab", { "url": "https://duckduckgo.com" }, function() {
+                                        compositor.bridgeRequest("POST", "/newtab", {}, function() {
                                             compositor.pollState()
                                             compositor.addressSheetOpen = true
                                             urlInput.text = ""
@@ -519,7 +1154,7 @@ WaylandCompositor {
                                 color: "#172742"
                                 Text {
                                     anchors.centerIn: parent
-                                    text: "↻ Odśwież"
+                                    text: compositor.t("↻ Odśwież", "↻ Reload", "↻ Neu laden", "↻ Recharger", "↻ Recargar")
                                     color: "#e6f1ff"
                                     font.pixelSize: 12 * hostWin.s
                                 }
@@ -539,7 +1174,7 @@ WaylandCompositor {
                                 color: "#172742"
                                 Text {
                                     anchors.centerIn: parent
-                                    text: "⚙ Opcje"
+                                    text: compositor.t("⚙ Opcje", "⚙ Options", "⚙ Optionen", "⚙ Options", "⚙ Opciones")
                                     color: "#a8d8ff"
                                     font.pixelSize: 12 * hostWin.s
                                     font.bold: true
@@ -548,7 +1183,11 @@ WaylandCompositor {
                                     anchors.fill: parent
                                     onClicked: {
                                         compositor.drawerOpen = false
-                                        compositor.bridgeRequest("POST", "/open-settings", {}, null)
+                                        if (compositor.isChildProfile) {
+                                            compositor.bridgeRequest("POST", "/open-techapps", {}, null)
+                                        } else {
+                                            compositor.bridgeRequest("POST", "/open-settings", {}, null)
+                                        }
                                     }
                                 }
                             }
@@ -560,7 +1199,7 @@ WaylandCompositor {
                                 color: "#2d1826"
                                 Text {
                                     anchors.centerIn: parent
-                                    text: "✕ Zamknij"
+                                    text: compositor.t("✕ Zamknij", "✕ Close", "✕ Schließen", "✕ Fermer", "✕ Cerrar")
                                     color: "#ff6b81"
                                     font.pixelSize: 12 * hostWin.s
                                     font.bold: true
@@ -575,122 +1214,39 @@ WaylandCompositor {
                             }
                         }
 
-                        // Tech-Calendar + Updates quick action row
-                        Row {
+                        // Child profile badge & PIN switch button (when in Child mode)
+                        Rectangle {
+                            visible: compositor.isChildProfile
                             width: parent.width
-                            spacing: 8 * hostWin.s
-
-                            Rectangle {
-                                width: (parent.width - 8 * hostWin.s) * 0.56
-                                height: 42 * hostWin.s
-                                radius: 12 * hostWin.s
-                                color: "#0f2a24"
-                                border.color: "#2ee59d"
-                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    width: parent.width - 12 * hostWin.s
-                                    horizontalAlignment: Text.AlignHCenter
-                                    elide: Text.ElideRight
-                                    text: "📅 Do Tech-Calendar"
-                                    color: "#2ee59d"
-                                    font.pixelSize: 12 * hostWin.s
-                                    font.bold: true
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: compositor.sendCurrentPageToCalendar()
-                                }
-                            }
-
-                            Rectangle {
-                                width: (parent.width - 8 * hostWin.s) * 0.44
-                                height: 42 * hostWin.s
-                                radius: 12 * hostWin.s
-                                color: compositor.updateAvailable ? "#0d2a3d" : "#172742"
-                                border.color: compositor.updateAvailable ? "#00e5ff" : "#2b456e"
-                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    width: parent.width - 12 * hostWin.s
-                                    horizontalAlignment: Text.AlignHCenter
-                                    elide: Text.ElideRight
-                                    text: compositor.updateAvailable && compositor.updateLatestVersion.length > 0
-                                          ? ("⬆ v" + compositor.updateLatestVersion)
-                                          : "⬆ Aktualizacje"
-                                    color: compositor.updateAvailable ? "#00e5ff" : "#cfe4ff"
-                                    font.pixelSize: 12 * hostWin.s
-                                    font.bold: compositor.updateAvailable
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: compositor.openUpdatesPage()
-                                }
-                            }
-                        }
-
-                        // Update channel quick toggle (Stable <-> Alpha)
-                        Row {
-                            width: parent.width
-                            spacing: 6 * hostWin.s
+                            height: 44 * hostWin.s
+                            radius: 12 * hostWin.s
+                            color: "#0f2a24"
+                            border.color: "#2ee59d"
+                            border.width: Math.max(1, Math.round(hostWin.s * 0.6))
 
                             Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "Kanał:"
-                                color: "#7f9bc2"
-                                font.pixelSize: 11 * hostWin.s
+                                anchors.centerIn: parent
+                                text: compositor.t(
+                                    "🛡 Profil Dziecko • Wyjdź (6-cyfrowy PIN)",
+                                    "🛡 Child Profile • Exit (6-digit PIN)",
+                                    "🛡 Kinderprofil • Beenden (6-stellige PIN)",
+                                    "🛡 Profil Enfant • Quitter (PIN 6 chiffres)",
+                                    "🛡 Perfil Niño • Salir (PIN 6 dígitos)"
+                                )
+                                color: "#2ee59d"
+                                font.pixelSize: 12 * hostWin.s
                                 font.bold: true
                             }
-
-                            Rectangle {
-                                width: (parent.width - 52 * hostWin.s) * 0.5
-                                height: 32 * hostWin.s
-                                radius: 10 * hostWin.s
-                                color: compositor.updateChannel !== "alpha" ? "#0d2a3d" : "#132036"
-                                border.color: compositor.updateChannel !== "alpha" ? "#00e5ff" : "#223656"
-                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "Stable"
-                                    color: compositor.updateChannel !== "alpha" ? "#00e5ff" : "#8fa8c8"
-                                    font.pixelSize: 11 * hostWin.s
-                                    font.bold: compositor.updateChannel !== "alpha"
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: compositor.setUpdateChannel("stable")
-                                }
-                            }
-
-                            Rectangle {
-                                width: (parent.width - 52 * hostWin.s) * 0.5
-                                height: 32 * hostWin.s
-                                radius: 10 * hostWin.s
-                                color: compositor.updateChannel === "alpha" ? "#2e1f0d" : "#132036"
-                                border.color: compositor.updateChannel === "alpha" ? "#ffaa33" : "#223656"
-                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "Alpha"
-                                    color: compositor.updateChannel === "alpha" ? "#ffaa33" : "#8fa8c8"
-                                    font.pixelSize: 11 * hostWin.s
-                                    font.bold: compositor.updateChannel === "alpha"
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: compositor.setUpdateChannel("alpha")
-                                }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: compositor.openGuardianPinModal()
                             }
                         }
 
                         // Open Tabs section
                         Text {
                             visible: compositor.openTabs.length > 0
-                            text: "OTWARTE KARTY (" + compositor.openTabs.length + ")"
+                            text: compositor.t("OTWARTE KARTY", "OPEN TABS", "OFFENE TABS", "ONGLETS OUVERTS", "PESTAÑAS ABIERTAS") + " (" + compositor.openTabs.length + ")"
                             color: "#7f9bc2"
                             font.pixelSize: 11 * hostWin.s
                             font.bold: true
@@ -727,6 +1283,9 @@ WaylandCompositor {
                                                     compositor.pollState()
                                                 })
                                             }
+                                            onPressAndHold: {
+                                                compositor.openPageActionMenu(modelData.url, modelData.title, "")
+                                            }
                                         }
                                     }
 
@@ -756,53 +1315,1201 @@ WaylandCompositor {
                             }
                         }
 
-                        // Quick Bookmarks section
-                        Text {
-                            text: "SZYBKIE ZAKŁADKI"
-                            color: "#7f9bc2"
-                            font.pixelSize: 11 * hostWin.s
-                            font.bold: true
-                        }
-
-                        Flow {
+                        // Clickable Bookmarks entry (opens interactive folders & websites manager)
+                        Rectangle {
                             width: drawerCol.width
-                            spacing: 8 * hostWin.s
+                            height: 52 * hostWin.s
+                            radius: 12 * hostWin.s
+                            color: bmEntryMa.pressed ? "#1b3457" : "#152540"
+                            border.color: "#2b4b7a"
+                            border.width: Math.max(1, Math.round(hostWin.s * 0.6))
 
-                            Repeater {
-                                model: compositor.savedBookmarks
-                                delegate: Rectangle {
-                                    height: 40 * hostWin.s
-                                    width: Math.min(drawerCol.width, bmLabel.implicitWidth + 26 * hostWin.s)
-                                    radius: 20 * hostWin.s
-                                    color: "#162640"
-                                    border.color: "#26406b"
-                                    border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12 * hostWin.s
+                                anchors.rightMargin: 12 * hostWin.s
+                                spacing: 10 * hostWin.s
+
+                                Rectangle {
+                                    width: 32 * hostWin.s
+                                    height: 32 * hostWin.s
+                                    radius: 10 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: "#11334d"
+                                    border.color: "#00e5ff"
+                                    border.width: Math.max(1, Math.round(hostWin.s * 0.4))
 
                                     Text {
-                                        id: bmLabel
                                         anchors.centerIn: parent
-                                        text: modelData.title || compositor.displayHost(modelData.url)
-                                        color: "#e6f1ff"
-                                        font.pixelSize: 13 * hostWin.s
-                                    }
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        onClicked: compositor.navigateTo(modelData.url)
+                                        text: "★"
+                                        color: "#00e5ff"
+                                        font.pixelSize: 15 * hostWin.s
+                                        font.bold: true
                                     }
                                 }
+
+                                Column {
+                                    width: parent.width - 70 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 1 * hostWin.s
+
+                                    Text {
+                                        width: parent.width
+                                        text: compositor.t("Zakładki", "Bookmarks", "Lesezeichen", "Favoris", "Marcadores")
+                                        color: "#e6f1ff"
+                                        font.pixelSize: 14 * hostWin.s
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: (compositor.bookmarkFolders.length > 0
+                                               ? (compositor.bookmarkFolders.length + " " + compositor.t("fold.", "folders") + " • ")
+                                               : "")
+                                              + compositor.savedBookmarks.length + " " + compositor.t("stron", "sites")
+                                        color: "#7f9bc2"
+                                        font.pixelSize: 11 * hostWin.s
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "›"
+                                    color: "#00e5ff"
+                                    font.pixelSize: 20 * hostWin.s
+                                    font.bold: true
+                                }
+                            }
+
+                            MouseArea {
+                                id: bmEntryMa
+                                anchors.fill: parent
+                                onClicked: compositor.openBookmarksManager()
                             }
                         }
                     }
                 }
             }
 
-            // 4. Thumb-First Address & Search Overlay (sits right above the touch keyboard!)
+            // 3b. Interactive Bookmarks & Folders Manager Sheet
+            Rectangle {
+                id: bookmarksSheet
+                z: 55
+                visible: compositor.bookmarksSheetOpen
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: (compositor.bmInputTarget.length > 0) ? parent.bottom : bottomNavBar.top
+                anchors.bottomMargin: (compositor.bmInputTarget.length > 0) ? hostWin.activeKeyboardHeight : 0
+                height: Math.min(
+                    (compositor.bmInputTarget.length > 0 ? Math.max(180 * hostWin.s, hostWin.height - hostWin.activeKeyboardHeight - 20 * hostWin.s) : (hostWin.height * 0.78)),
+                    Math.max(240 * hostWin.s, bmSheetCol.implicitHeight + 28 * hostWin.s)
+                )
+                color: "#0d1729"
+                radius: 18 * hostWin.s
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 18 * hostWin.s
+                    color: parent.color
+                }
+
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    height: Math.max(2, hostWin.s)
+                    color: "#00e5ff"
+                }
+
+                Flickable {
+                    anchors.fill: parent
+                    anchors.margins: 14 * hostWin.s
+                    contentHeight: bmSheetCol.implicitHeight
+                    clip: true
+
+                    Column {
+                        id: bmSheetCol
+                        width: parent.width
+                        spacing: 10 * hostWin.s
+
+                        // Sheet header (Root title OR Folder breadcrumb + Close)
+                        Row {
+                            width: parent.width
+                            spacing: 8 * hostWin.s
+
+                            Rectangle {
+                                visible: compositor.activeBookmarkFolder.length > 0 && compositor.bmFormMode.length === 0
+                                width: 34 * hostWin.s
+                                height: 34 * hostWin.s
+                                radius: 10 * hostWin.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: "#172742"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "‹"
+                                    color: "#00e5ff"
+                                    font.pixelSize: 20 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        compositor.activeBookmarkFolder = ""
+                                        compositor.bmStatusToast = ""
+                                    }
+                                }
+                            }
+
+                            Text {
+                                width: parent.width - (compositor.activeBookmarkFolder.length > 0 && compositor.bmFormMode.length === 0 ? 116 * hostWin.s : 44 * hostWin.s)
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: compositor.activeBookmarkFolder.length > 0
+                                      ? ("📁  " + compositor.activeBookmarkFolder)
+                                      : ("★  " + compositor.t("Zakładki", "Bookmarks", "Lesezeichen", "Favoris", "Marcadores"))
+                                color: "#e8f4ff"
+                                font.pixelSize: 16 * hostWin.s
+                                font.bold: true
+                                elide: Text.ElideRight
+                            }
+
+                            // Delete currently opened folder (moves its pages safely to root)
+                            Rectangle {
+                                visible: compositor.activeBookmarkFolder.length > 0 && !compositor.bookmarksReadOnly && compositor.bmFormMode.length === 0
+                                width: 34 * hostWin.s
+                                height: 34 * hostWin.s
+                                radius: 10 * hostWin.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: "#2d1826"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "🗑"
+                                    color: "#ff6b81"
+                                    font.pixelSize: 14 * hostWin.s
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.deleteFolderByName(compositor.activeBookmarkFolder)
+                                }
+                            }
+
+                            Rectangle {
+                                width: 34 * hostWin.s
+                                height: 34 * hostWin.s
+                                radius: 10 * hostWin.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: "#1c2d4a"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "✕"
+                                    color: "#cfe4ff"
+                                    font.pixelSize: 14 * hostWin.s
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.closeAllOverlays()
+                                }
+                            }
+                        }
+
+                        // Status toast banner
+                        Text {
+                            visible: compositor.bmStatusToast.length > 0
+                            width: parent.width
+                            text: compositor.bmStatusToast
+                            color: "#2ee59d"
+                            font.pixelSize: 12 * hostWin.s
+                            wrapMode: Text.Wrap
+                        }
+
+                        // Quick action buttons (hidden in Child read-only mode or while editing form)
+                        Row {
+                            visible: !compositor.bookmarksReadOnly && compositor.bmFormMode.length === 0
+                            width: parent.width
+                            spacing: 6 * hostWin.s
+
+                            Rectangle {
+                                width: compositor.activeBookmarkFolder.length === 0
+                                       ? (parent.width - 12 * hostWin.s) / 3
+                                       : (parent.width - 6 * hostWin.s) / 2
+                                height: 40 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#0f2e3d"
+                                border.color: "#00e5ff"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("☆ Ta strona", "☆ This page")
+                                    color: "#00e5ff"
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.bookmarkCurrentPage()
+                                }
+                            }
+
+                            Rectangle {
+                                width: compositor.activeBookmarkFolder.length === 0
+                                       ? (parent.width - 12 * hostWin.s) / 3
+                                       : (parent.width - 6 * hostWin.s) / 2
+                                height: 40 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#172742"
+                                border.color: "#2d4c7a"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("+ Strona", "+ Page")
+                                    color: "#e6f1ff"
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.openAddPageForm()
+                                }
+                            }
+
+                            Rectangle {
+                                visible: compositor.activeBookmarkFolder.length === 0
+                                width: (parent.width - 12 * hostWin.s) / 3
+                                height: 40 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#122a27"
+                                border.color: "#2ee59d"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("+ Folder", "+ Folder")
+                                    color: "#2ee59d"
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.openNewFolderForm()
+                                }
+                            }
+                        }
+
+                        // FORM 1: Create New Folder
+                        Column {
+                            visible: compositor.bmFormMode === "new_folder"
+                            width: parent.width
+                            spacing: 8 * hostWin.s
+
+                            Text {
+                                text: compositor.t("Nowy folder zakładek", "New bookmark folder")
+                                color: "#2ee59d"
+                                font.pixelSize: 13 * hostWin.s
+                                font.bold: true
+                            }
+
+                            Rectangle {
+                                width: parent.width
+                                height: 44 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#162540"
+                                border.color: compositor.bmInputTarget === "folderName" ? "#00e5ff" : "#2c4670"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.6))
+
+                                Text {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12 * hostWin.s
+                                    anchors.rightMargin: 12 * hostWin.s
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: compositor.bmFolderNameInput.length > 0
+                                          ? (compositor.bmFolderNameInput + (compositor.bmInputTarget === "folderName" ? "|" : ""))
+                                          : compositor.t("Nazwa folderu (np. Praca, Muzyka)...", "Folder name (e.g. Work, Music)...")
+                                    color: compositor.bmFolderNameInput.length > 0 ? "#ffffff" : "#6c86ad"
+                                    font.pixelSize: 14 * hostWin.s
+                                    elide: Text.ElideLeft
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.bmInputTarget = "folderName"
+                                }
+                            }
+
+                            Row {
+                                width: parent.width
+                                spacing: 8 * hostWin.s
+
+                                Rectangle {
+                                    width: (parent.width - 8 * hostWin.s) / 2
+                                    height: 40 * hostWin.s
+                                    radius: 10 * hostWin.s
+                                    color: "#1b2b47"
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: compositor.t("Anuluj", "Cancel")
+                                        color: "#cfe4ff"
+                                        font.pixelSize: 13 * hostWin.s
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: {
+                                            compositor.bmFormMode = ""
+                                            compositor.bmInputTarget = ""
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: (parent.width - 8 * hostWin.s) / 2
+                                    height: 40 * hostWin.s
+                                    radius: 10 * hostWin.s
+                                    color: "#2ee59d"
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: compositor.t("Utwórz folder", "Create folder")
+                                        color: "#06111f"
+                                        font.pixelSize: 13 * hostWin.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: compositor.submitBookmarkForm()
+                                    }
+                                }
+                            }
+                        }
+
+                        // FORM 2: Add Website (standalone OR inside a folder)
+                        Column {
+                            visible: compositor.bmFormMode === "add_page"
+                            width: parent.width
+                            spacing: 8 * hostWin.s
+
+                            Text {
+                                text: compositor.t("Dodaj stronę internetową", "Add website")
+                                color: "#00e5ff"
+                                font.pixelSize: 13 * hostWin.s
+                                font.bold: true
+                            }
+
+                            Rectangle {
+                                width: parent.width
+                                height: 42 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#162540"
+                                border.color: compositor.bmInputTarget === "pageTitle" ? "#00e5ff" : "#2c4670"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.6))
+
+                                Text {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12 * hostWin.s
+                                    anchors.rightMargin: 12 * hostWin.s
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: compositor.bmPageTitleInput.length > 0
+                                          ? (compositor.bmPageTitleInput + (compositor.bmInputTarget === "pageTitle" ? "|" : ""))
+                                          : compositor.t("Nazwa strony (opcjonalnie)...", "Page title (optional)...")
+                                    color: compositor.bmPageTitleInput.length > 0 ? "#ffffff" : "#6c86ad"
+                                    font.pixelSize: 13 * hostWin.s
+                                    elide: Text.ElideLeft
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.bmInputTarget = "pageTitle"
+                                }
+                            }
+
+                            Rectangle {
+                                width: parent.width
+                                height: 42 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#162540"
+                                border.color: compositor.bmInputTarget === "pageUrl" ? "#00e5ff" : "#2c4670"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.6))
+
+                                Text {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12 * hostWin.s
+                                    anchors.rightMargin: 12 * hostWin.s
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: compositor.bmPageUrlInput.length > 0
+                                          ? (compositor.bmPageUrlInput + (compositor.bmInputTarget === "pageUrl" ? "|" : ""))
+                                          : compositor.t("Adres URL (np. onet.pl)...", "URL (e.g. example.com)...")
+                                    color: compositor.bmPageUrlInput.length > 0 ? "#ffffff" : "#6c86ad"
+                                    font.pixelSize: 13 * hostWin.s
+                                    elide: Text.ElideLeft
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.bmInputTarget = "pageUrl"
+                                }
+                            }
+
+                            // Folder assignment chips (standalone root OR any existing folder)
+                            Flow {
+                                visible: compositor.bookmarkFolders.length > 0
+                                width: parent.width
+                                spacing: 6 * hostWin.s
+
+                                Rectangle {
+                                    height: 32 * hostWin.s
+                                    width: noFldLbl.implicitWidth + 20 * hostWin.s
+                                    radius: 16 * hostWin.s
+                                    color: compositor.bmPageFolderChoice === "" ? "#0f334a" : "#15233b"
+                                    border.color: compositor.bmPageFolderChoice === "" ? "#00e5ff" : "#284066"
+                                    border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                    Text {
+                                        id: noFldLbl
+                                        anchors.centerIn: parent
+                                        text: compositor.t("Bez folderu", "No folder")
+                                        color: compositor.bmPageFolderChoice === "" ? "#00e5ff" : "#9db8de"
+                                        font.pixelSize: 11 * hostWin.s
+                                        font.bold: compositor.bmPageFolderChoice === ""
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: compositor.bmPageFolderChoice = ""
+                                    }
+                                }
+
+                                Repeater {
+                                    model: compositor.bookmarkFolders
+                                    delegate: Rectangle {
+                                        height: 32 * hostWin.s
+                                        width: Math.min(bmSheetCol.width, fldPickLbl.implicitWidth + 20 * hostWin.s)
+                                        radius: 16 * hostWin.s
+                                        color: compositor.bmPageFolderChoice === modelData.name ? "#11332c" : "#15233b"
+                                        border.color: compositor.bmPageFolderChoice === modelData.name ? "#2ee59d" : "#284066"
+                                        border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                        Text {
+                                            id: fldPickLbl
+                                            anchors.centerIn: parent
+                                            text: "📁 " + modelData.name
+                                            color: compositor.bmPageFolderChoice === modelData.name ? "#2ee59d" : "#cfe4ff"
+                                            font.pixelSize: 11 * hostWin.s
+                                            font.bold: compositor.bmPageFolderChoice === modelData.name
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: compositor.bmPageFolderChoice = modelData.name
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row {
+                                width: parent.width
+                                spacing: 8 * hostWin.s
+
+                                Rectangle {
+                                    width: (parent.width - 8 * hostWin.s) / 2
+                                    height: 40 * hostWin.s
+                                    radius: 10 * hostWin.s
+                                    color: "#1b2b47"
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: compositor.t("Anuluj", "Cancel")
+                                        color: "#cfe4ff"
+                                        font.pixelSize: 13 * hostWin.s
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: {
+                                            compositor.bmFormMode = ""
+                                            compositor.bmInputTarget = ""
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: (parent.width - 8 * hostWin.s) / 2
+                                    height: 40 * hostWin.s
+                                    radius: 10 * hostWin.s
+                                    color: "#00c8e8"
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: compositor.t("Zapisz stronę", "Save page")
+                                        color: "#06111f"
+                                        font.pixelSize: 13 * hostWin.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: compositor.submitBookmarkForm()
+                                    }
+                                }
+                            }
+                        }
+
+                        // FORM 3: Move Bookmark to Folder (or back to standalone list)
+                        Column {
+                            visible: compositor.bmFormMode === "move_page" && compositor.bmMoveTarget !== null
+                            width: parent.width
+                            spacing: 8 * hostWin.s
+
+                            Text {
+                                width: parent.width
+                                text: compositor.t("Przenieś stronę: ", "Move page: ") + (compositor.bmMoveTarget ? compositor.bmMoveTarget.title : "")
+                                color: "#00e5ff"
+                                font.pixelSize: 13 * hostWin.s
+                                font.bold: true
+                                elide: Text.ElideRight
+                            }
+
+                            Rectangle {
+                                width: parent.width
+                                height: 42 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#152540"
+                                border.color: "#00e5ff"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("🌐 Bez folderu (lista główna)", "🌐 No folder (main list)")
+                                    color: "#e6f1ff"
+                                    font.pixelSize: 13 * hostWin.s
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        if (compositor.bmMoveTarget) {
+                                            compositor.moveBookmarkToFolder(compositor.bmMoveTarget.id, "")
+                                        }
+                                    }
+                                }
+                            }
+
+                            Repeater {
+                                model: compositor.bookmarkFolders
+                                delegate: Rectangle {
+                                    width: bmSheetCol.width
+                                    height: 42 * hostWin.s
+                                    radius: 10 * hostWin.s
+                                    color: "#122a27"
+                                    border.color: "#2ee59d"
+                                    border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "📁  " + modelData.name
+                                        color: "#2ee59d"
+                                        font.pixelSize: 13 * hostWin.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: {
+                                            if (compositor.bmMoveTarget) {
+                                                compositor.moveBookmarkToFolder(compositor.bmMoveTarget.id, modelData.name)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: parent.width
+                                height: 38 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#1b2b47"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("Anuluj", "Cancel")
+                                    color: "#cfe4ff"
+                                    font.pixelSize: 12 * hostWin.s
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        compositor.bmFormMode = ""
+                                        compositor.bmMoveTarget = null
+                                    }
+                                }
+                            }
+                        }
+
+                        // FORM 4: Pick Bookmark Destination (from Long-Press -> Add to Bookmarks)
+                        Column {
+                            visible: compositor.bmFormMode === "save_target"
+                            width: parent.width
+                            spacing: 8 * hostWin.s
+
+                            Text {
+                                width: parent.width
+                                text: compositor.t("Gdzie dodać stronę?", "Where should this page be saved?")
+                                color: "#00e5ff"
+                                font.pixelSize: 14 * hostWin.s
+                                font.bold: true
+                            }
+
+                            Rectangle {
+                                width: parent.width
+                                height: 48 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#122138"
+                                border.color: "#24406b"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                Column {
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.leftMargin: 12 * hostWin.s
+                                    anchors.rightMargin: 12 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 1 * hostWin.s
+
+                                    Text {
+                                        width: parent.width
+                                        text: compositor.bmPageTitleInput || compositor.displayHost(compositor.bmPageUrlInput)
+                                        color: "#ffffff"
+                                        font.pixelSize: 13 * hostWin.s
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: compositor.bmPageUrlInput
+                                        color: "#7f9bc2"
+                                        font.pixelSize: 10 * hostWin.s
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+
+                            // Option A: Save as standalone website on main list
+                            Rectangle {
+                                width: parent.width
+                                height: 46 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: "#0f2e3d"
+                                border.color: "#00e5ff"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.6))
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("🌐 Dodaj jako osobny element", "🌐 Add as standalone page")
+                                    color: "#00e5ff"
+                                    font.pixelSize: 13 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: compositor.savePendingBookmarkToFolder("")
+                                }
+                            }
+
+                            // Option B: Pick any existing folder
+                            Text {
+                                visible: compositor.bookmarkFolders.length > 0
+                                text: compositor.t("LUB WYBIERZ FOLDER:", "OR CHOOSE A FOLDER:")
+                                color: "#7f9bc2"
+                                font.pixelSize: 11 * hostWin.s
+                                font.bold: true
+                            }
+
+                            Repeater {
+                                model: compositor.bmFormMode === "save_target" ? compositor.bookmarkFolders : []
+                                delegate: Rectangle {
+                                    width: bmSheetCol.width
+                                    height: 44 * hostWin.s
+                                    radius: 12 * hostWin.s
+                                    color: "#122a27"
+                                    border.color: "#2ee59d"
+                                    border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 14 * hostWin.s
+                                        anchors.right: pickCntBadge.left
+                                        anchors.rightMargin: 8 * hostWin.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "📁  " + modelData.name
+                                        color: "#2ee59d"
+                                        font.pixelSize: 13 * hostWin.s
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Rectangle {
+                                        id: pickCntBadge
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 12 * hostWin.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 28 * hostWin.s
+                                        height: 22 * hostWin.s
+                                        radius: 11 * hostWin.s
+                                        color: "#1b3a4f"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: String(modelData.count || 0)
+                                            color: "#e6f1ff"
+                                            font.pixelSize: 11 * hostWin.s
+                                            font.bold: true
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: compositor.savePendingBookmarkToFolder(modelData.name)
+                                    }
+                                }
+                            }
+
+                            // Option C: Create a brand-new folder and drop the page directly inside
+                            Rectangle {
+                                width: parent.width
+                                height: 42 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: "#152540"
+                                border.color: "#2ee59d"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("+ Nowy folder i wklej tutaj", "+ New folder & save here")
+                                    color: "#2ee59d"
+                                    font.pixelSize: 12 * hostWin.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        compositor.bmPendingSaveAfterNewFolder = true
+                                        compositor.bmFormMode = "new_folder"
+                                        compositor.bmFolderNameInput = ""
+                                        compositor.bmInputTarget = "folderName"
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: parent.width
+                                height: 38 * hostWin.s
+                                radius: 10 * hostWin.s
+                                color: "#1b2b47"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: compositor.t("Anuluj", "Cancel")
+                                    color: "#cfe4ff"
+                                    font.pixelSize: 12 * hostWin.s
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        compositor.bmFormMode = ""
+                                        compositor.bmPendingSaveAfterNewFolder = false
+                                    }
+                                }
+                            }
+                        }
+
+                        // BROWSE MODE: Folders (when at root)
+                        Text {
+                            visible: compositor.bmFormMode.length === 0 && compositor.activeBookmarkFolder.length === 0 && compositor.bookmarkFolders.length > 0
+                            text: compositor.t("FOLDERY", "FOLDERS", "ORDNER", "DOSSIERS", "CARPETAS")
+                            color: "#7f9bc2"
+                            font.pixelSize: 11 * hostWin.s
+                            font.bold: true
+                        }
+
+                        Repeater {
+                            model: (compositor.bmFormMode.length === 0 && compositor.activeBookmarkFolder.length === 0) ? compositor.bookmarkFolders : []
+                            delegate: Rectangle {
+                                width: bmSheetCol.width
+                                height: 48 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: "#122638"
+                                border.color: "#254d63"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                Text {
+                                    id: fldIcon
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 12 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "📁"
+                                    font.pixelSize: 16 * hostWin.s
+                                }
+
+                                Text {
+                                    anchors.left: fldIcon.right
+                                    anchors.leftMargin: 10 * hostWin.s
+                                    anchors.right: fldRightRow.left
+                                    anchors.rightMargin: 8 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.name
+                                    color: "#e8f4ff"
+                                    font.pixelSize: 14 * hostWin.s
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+
+                                Row {
+                                    id: fldRightRow
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 12 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 8 * hostWin.s
+
+                                    Rectangle {
+                                        width: 28 * hostWin.s
+                                        height: 22 * hostWin.s
+                                        radius: 11 * hostWin.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: "#1b3a4f"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: String(modelData.count || 0)
+                                            color: "#2ee59d"
+                                            font.pixelSize: 11 * hostWin.s
+                                            font.bold: true
+                                        }
+                                    }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "›"
+                                        color: "#7f9bc2"
+                                        font.pixelSize: 18 * hostWin.s
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        compositor.activeBookmarkFolder = modelData.name
+                                        compositor.bmStatusToast = ""
+                                    }
+                                }
+                            }
+                        }
+
+                        // BROWSE MODE: Websites (standalone at root OR inside activeBookmarkFolder)
+                        Text {
+                            visible: compositor.bmFormMode.length === 0
+                            text: compositor.activeBookmarkFolder.length > 0
+                                  ? compositor.t("STRONY W FOLDERZE", "PAGES IN FOLDER")
+                                  : compositor.t("STRONY INTERNETOWE", "WEBSITES", "WEBSEITEN", "SITES WEB", "SITIOS WEB")
+                            color: "#7f9bc2"
+                            font.pixelSize: 11 * hostWin.s
+                            font.bold: true
+                        }
+
+                        Repeater {
+                            model: compositor.bmFormMode.length === 0
+                                   ? (compositor.activeBookmarkFolder.length > 0
+                                      ? (compositor.folderBookmarks[compositor.activeBookmarkFolder] || [])
+                                      : compositor.rootBookmarks)
+                                   : []
+                            delegate: Rectangle {
+                                id: bmCard
+                                width: bmSheetCol.width
+                                height: 52 * hostWin.s
+                                radius: 12 * hostWin.s
+                                color: "#14223a"
+                                border.color: "#22385c"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                                Rectangle {
+                                    id: bmBadge
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 10 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 30 * hostWin.s
+                                    height: 30 * hostWin.s
+                                    radius: 15 * hostWin.s
+                                    color: "#1b3357"
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: (modelData.title && modelData.title.length > 0) ? modelData.title.slice(0, 1).toUpperCase() : "🌐"
+                                        color: "#00e5ff"
+                                        font.pixelSize: 13 * hostWin.s
+                                        font.bold: true
+                                    }
+                                }
+
+                                Column {
+                                    id: bmTextCol
+                                    anchors.left: bmBadge.right
+                                    anchors.leftMargin: 10 * hostWin.s
+                                    anchors.right: bmActionsRow.left
+                                    anchors.rightMargin: 8 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 1 * hostWin.s
+                                    clip: true
+
+                                    Text {
+                                        width: parent.width
+                                        text: modelData.title || compositor.displayHost(modelData.url)
+                                        color: "#e6f1ff"
+                                        font.pixelSize: 13 * hostWin.s
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: compositor.displayHost(modelData.url)
+                                        color: "#7f9bc2"
+                                        font.pixelSize: 10 * hostWin.s
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                // Tap anywhere on left/text area to open; long-press for Copy / Move / Bookmarks actions
+                                MouseArea {
+                                    anchors.left: parent.left
+                                    anchors.right: bmActionsRow.left
+                                    anchors.top: parent.top
+                                    anchors.bottom: parent.bottom
+                                    onClicked: compositor.navigateTo(modelData.url)
+                                    onPressAndHold: compositor.openPageActionMenu(modelData.url, modelData.title, modelData.id)
+                                }
+
+                                // Action buttons pinned strictly to the far right edge
+                                Row {
+                                    id: bmActionsRow
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 8 * hostWin.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 6 * hostWin.s
+
+                                    Rectangle {
+                                        visible: !compositor.bookmarksReadOnly && (compositor.bookmarkFolders.length > 0 || compositor.activeBookmarkFolder.length > 0)
+                                        width: 32 * hostWin.s
+                                        height: 32 * hostWin.s
+                                        radius: 8 * hostWin.s
+                                        color: "#1b304d"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "📁"
+                                            font.pixelSize: 13 * hostWin.s
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: {
+                                                compositor.bmMoveTarget = modelData
+                                                compositor.bmFormMode = "move_page"
+                                                compositor.bmInputTarget = ""
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        visible: !compositor.bookmarksReadOnly
+                                        width: 32 * hostWin.s
+                                        height: 32 * hostWin.s
+                                        radius: 8 * hostWin.s
+                                        color: "#2b1b2a"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "✕"
+                                            color: "#ff8aa0"
+                                            font.pixelSize: 12 * hostWin.s
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: compositor.deleteBookmarkById(modelData.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Empty state hint
+                        Text {
+                            visible: compositor.bmFormMode.length === 0 && (
+                                compositor.activeBookmarkFolder.length > 0
+                                    ? ((compositor.folderBookmarks[compositor.activeBookmarkFolder] || []).length === 0)
+                                    : (compositor.rootBookmarks.length === 0 && compositor.bookmarkFolders.length === 0)
+                            )
+                            width: parent.width
+                            text: compositor.activeBookmarkFolder.length > 0
+                                  ? compositor.t("Folder jest pusty. Kliknij «☆ Ta strona» lub «+ Strona», aby dodać strony.", "Folder is empty. Tap '☆ This page' or '+ Page' to add websites.")
+                                  : compositor.t("Brak zakładek. Dodaj stronę lub utwórz folder.", "No bookmarks yet. Add a page or create a folder.")
+                            color: "#7f9bc2"
+                            font.pixelSize: 12 * hostWin.s
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+            }
+
+            // 3c. Long-Press Website Action Menu (Copy / Add to Bookmarks -> Folder or Standalone)
+            Rectangle {
+                id: pageActionSheet
+                z: 65
+                visible: compositor.pageActionOpen
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: bottomNavBar.top
+                height: pageActCol.implicitHeight + 28 * hostWin.s
+                color: "#0d1729"
+                radius: 18 * hostWin.s
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 18 * hostWin.s
+                    color: parent.color
+                }
+
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    height: Math.max(2, hostWin.s)
+                    color: "#00e5ff"
+                }
+
+                Column {
+                    id: pageActCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 14 * hostWin.s
+                    spacing: 10 * hostWin.s
+
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: 44 * hostWin.s
+                        height: 4 * hostWin.s
+                        radius: 2 * hostWin.s
+                        color: "#38527a"
+                    }
+
+                    Column {
+                        width: parent.width
+                        spacing: 2 * hostWin.s
+
+                        Text {
+                            width: parent.width
+                            text: compositor.pageActionTitle || compositor.displayHost(compositor.pageActionUrl)
+                            color: "#e8f4ff"
+                            font.pixelSize: 15 * hostWin.s
+                            font.bold: true
+                            elide: Text.ElideRight
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: compositor.pageActionUrl
+                            color: "#7f9bc2"
+                            font.pixelSize: 11 * hostWin.s
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    // Action 1: Copy URL
+                    Rectangle {
+                        width: parent.width
+                        height: 48 * hostWin.s
+                        radius: 12 * hostWin.s
+                        color: copyActMa.pressed ? "#1d3559" : "#152540"
+                        border.color: "#2b4b7a"
+                        border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 16 * hostWin.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: compositor.t("📋  Kopiuj adres", "📋  Copy link", "📋  Link kopieren", "📋  Copier le lien", "📋  Copiar enlace")
+                            color: "#e6f1ff"
+                            font.pixelSize: 14 * hostWin.s
+                            font.bold: true
+                        }
+                        MouseArea {
+                            id: copyActMa
+                            anchors.fill: parent
+                            onClicked: {
+                                var u = compositor.pageActionUrl
+                                compositor.pageActionOpen = false
+                                compositor.copyTextToClipboard(u)
+                            }
+                        }
+                    }
+
+                    // Action 2: Add to Bookmarks (immediately opens Bookmarks destination picker)
+                    Rectangle {
+                        visible: !compositor.isChildProfile
+                        width: parent.width
+                        height: 48 * hostWin.s
+                        radius: 12 * hostWin.s
+                        color: addBmActMa.pressed ? "#144257" : "#0f2e3d"
+                        border.color: "#00e5ff"
+                        border.width: Math.max(1, Math.round(hostWin.s * 0.6))
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 16 * hostWin.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: compositor.pageActionBookmarkId.length > 0
+                                  ? compositor.t("📁  Przenieś do folderu / zakładek", "📁  Move to folder / bookmarks")
+                                  : compositor.t("★  Dodaj do zakładek", "★  Add to Bookmarks", "★  Zu Lesezeichen hinzufügen", "★  Ajouter aux favoris", "★  Añadir a marcadores")
+                            color: "#00e5ff"
+                            font.pixelSize: 14 * hostWin.s
+                            font.bold: true
+                        }
+                        MouseArea {
+                            id: addBmActMa
+                            anchors.fill: parent
+                            onClicked: {
+                                compositor.openBookmarkDestinationPicker(compositor.pageActionUrl, compositor.pageActionTitle)
+                            }
+                        }
+                    }
+
+                    // Cancel
+                    Rectangle {
+                        width: parent.width
+                        height: 42 * hostWin.s
+                        radius: 12 * hostWin.s
+                        color: "#1a2942"
+                        Text {
+                            anchors.centerIn: parent
+                            text: compositor.t("Anuluj", "Cancel", "Abbrechen", "Annuler", "Cancelar")
+                            color: "#9db8de"
+                            font.pixelSize: 13 * hostWin.s
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: compositor.pageActionOpen = false
+                        }
+                    }
+                }
+            }
+
+            // Floating quick toast feedback (e.g. "Link copied")
+            Rectangle {
+                z: 90
+                visible: compositor.quickToastText.length > 0
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: bottomNavBar.visible ? bottomNavBar.top : parent.bottom
+                anchors.bottomMargin: 16 * hostWin.s
+                width: Math.min(parent.width - 28 * hostWin.s, quickToastLbl.implicitWidth + 32 * hostWin.s)
+                height: 38 * hostWin.s
+                radius: 19 * hostWin.s
+                color: "#ee0f233b"
+                border.color: "#00e5ff"
+                border.width: Math.max(1, Math.round(hostWin.s * 0.6))
+
+                Text {
+                    id: quickToastLbl
+                    anchors.centerIn: parent
+                    text: compositor.quickToastText
+                    color: "#e8f6ff"
+                    font.pixelSize: 13 * hostWin.s
+                    font.bold: true
+                }
+            }
+
+            // 4. Thumb-First Address & Search Overlay (sits right above native Sailfish OS keyboard!)
             Rectangle {
                 id: addressDock
                 z: 60
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.bottom: (compositor.addressSheetOpen || compositor.webInputOpen) ? touchKeyboardLoader.top : parent.bottom
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: hostWin.activeKeyboardHeight
                 height: addrCol.implicitHeight + 22 * hostWin.s
                 color: "#0e1729"
                 visible: compositor.addressSheetOpen
@@ -879,17 +2586,40 @@ WaylandCompositor {
                             onAccepted: compositor.navigateTo(text)
                         }
 
+                        // Long-press on address text in URL input -> Copy / Add to Bookmarks (Folder or Standalone)
+                        MouseArea {
+                            id: urlInputHoldArea
+                            anchors.left: parent.left
+                            anchors.right: clearUrlBtn.left
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            pressAndHoldInterval: 420
+                            onClicked: {
+                                compositor.urlReplaceOnNextType = false
+                                urlInput.deselect()
+                                urlInput.cursorPosition = urlInput.text.length
+                                urlInput.forceActiveFocus()
+                                compositor.showNativeIm("qml", "url", urlInput.text)
+                            }
+                            onPressAndHold: {
+                                var targetUrl = urlInput.text.trim()
+                                if (!targetUrl) targetUrl = compositor.currentUrl
+                                compositor.openPageActionMenu(targetUrl, compositor.currentTitle, "")
+                            }
+                        }
+
                         Text {
                             anchors.left: parent.left
                             anchors.leftMargin: 16 * hostWin.s
                             anchors.verticalCenter: parent.verticalCenter
-                            text: "Wpisz adres lub szukaj..."
+                            text: compositor.t("Wpisz adres lub szukaj...", "Enter URL or search...", "URL oder Suche eingeben...", "Saisir une URL ou rechercher...", "Escribe URL o busca...")
                             color: "#6f8ab0"
                             font.pixelSize: 14 * hostWin.s
                             visible: urlInput.text.length === 0
                         }
 
                         Rectangle {
+                            id: clearUrlBtn
                             visible: urlInput.text.length > 0
                             anchors.right: parent.right
                             anchors.rightMargin: 8 * hostWin.s
@@ -907,8 +2637,10 @@ WaylandCompositor {
                             MouseArea {
                                 anchors.fill: parent
                                 onClicked: {
+                                    compositor.urlReplaceOnNextType = false
                                     urlInput.text = ""
                                     urlInput.forceActiveFocus()
+                                    compositor.showNativeIm("qml", "url", "")
                                 }
                             }
                         }
@@ -916,13 +2648,14 @@ WaylandCompositor {
                 }
             }
 
-            // 5. Live Web-Page Keyboard Toolbar (types directly into focused web input without stealing focus!)
+            // 5. Live Web-Page Keyboard Toolbar (sits flush above native Sailfish OS keyboard!)
             Rectangle {
                 id: webInputDock
                 z: 60
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.bottom: (compositor.addressSheetOpen || compositor.webInputOpen) ? touchKeyboardLoader.top : parent.bottom
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: hostWin.activeKeyboardHeight
                 height: 44 * hostWin.s
                 color: "#0e1729"
                 visible: compositor.webInputOpen
@@ -1144,11 +2877,12 @@ WaylandCompositor {
                 }
             }
 
-            // 5d. One-Tap App Update Pill (opens Tech-Web UpdatePage directly)
+            // 5d. One-Tap App Update Pill (opens Tech-Web UpdatePage directly, hidden in Child mode)
             Rectangle {
                 id: updateBanner
                 z: 73
-                visible: compositor.updateAvailable
+                visible: !compositor.isChildProfile
+                         && compositor.updateAvailable
                          && !compositor.updateBannerDismissed
                          && compositor.updateLatestVersion.length > 0
                          && compositor.pendingOtpCode.length < 4
@@ -1229,10 +2963,10 @@ WaylandCompositor {
                     id: gestureHudLabel
                     anchors.centerIn: parent
                     text: compositor.gesturePreview === "back"
-                          ? "‹  Wstecz"
+                          ? compositor.t("‹  Wstecz", "‹  Back", "‹  Zurück", "‹  Précédent", "‹  Atrás")
                           : (compositor.gesturePreview === "forward"
-                             ? "Dalej  ›"
-                             : "▲  Karty i zakładki")
+                             ? compositor.t("Dalej  ›", "Forward  ›", "Vorwärts  ›", "Suivant  ›", "Adelante  ›")
+                             : compositor.t("▲  Karty i zakładki", "▲  Tabs & bookmarks", "▲  Tabs & Lesezeichen", "▲  Onglets & favoris", "▲  Pestañas y marcadores"))
                     color: "#e8f6ff"
                     font.pixelSize: 14 * hostWin.s
                     font.bold: true
@@ -1285,7 +3019,9 @@ WaylandCompositor {
                         anchors.verticalCenter: parent.verticalCenter
                         radius: 20 * hostWin.s
                         color: compositor.gesturePreview.length > 0 ? "#1b3154" : "#16243d"
-                        border.color: compositor.gesturePreview.length > 0 ? "#00e5ff" : "#243b61"
+                        border.color: compositor.gesturePreview.length > 0
+                                      ? "#00e5ff"
+                                      : (compositor.isChildProfile ? "#2ee59d" : "#243b61")
                         border.width: Math.max(1, Math.round(hostWin.s * 0.5))
 
                         Row {
@@ -1296,7 +3032,7 @@ WaylandCompositor {
 
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: compositor.currentUrl.indexOf("https://") === 0 ? "🔒" : "🌐"
+                                text: compositor.isChildProfile ? "🛡" : (compositor.currentUrl.indexOf("https://") === 0 ? "🔒" : "🌐")
                                 font.pixelSize: 12 * hostWin.s
                             }
 
@@ -1316,21 +3052,38 @@ WaylandCompositor {
                             property real startX: 0
                             property real startY: 0
                             property bool dragged: false
+                            property bool longPressed: false
+
+                            Timer {
+                                id: urlLongPressTimer
+                                interval: 420
+                                repeat: false
+                                onTriggered: {
+                                    if (!urlGestureArea.pressed || urlGestureArea.dragged) return
+                                    urlGestureArea.longPressed = true
+                                    compositor.gesturePreview = ""
+                                    compositor.openPageActionMenu(compositor.currentUrl, compositor.currentTitle, "")
+                                }
+                            }
 
                             onPressed: {
                                 startX = mouse.x
                                 startY = mouse.y
                                 dragged = false
+                                longPressed = false
                                 compositor.gesturePreview = ""
+                                urlLongPressTimer.restart()
                             }
 
                             onPositionChanged: {
                                 var dx = mouse.x - startX
                                 var dy = mouse.y - startY
                                 var thresh = 26 * hostWin.s
-                                if (Math.abs(dx) > 10 * hostWin.s || Math.abs(dy) > 10 * hostWin.s) {
+                                if (Math.abs(dx) > 18 * hostWin.s || Math.abs(dy) > 18 * hostWin.s) {
                                     dragged = true
+                                    urlLongPressTimer.stop()
                                 }
+                                if (longPressed) return
                                 if (dy < -thresh && Math.abs(dy) > Math.abs(dx) * 1.15) {
                                     compositor.gesturePreview = "drawer"
                                 } else if (dx > thresh && Math.abs(dx) > Math.abs(dy) * 1.15) {
@@ -1343,6 +3096,11 @@ WaylandCompositor {
                             }
 
                             onReleased: {
+                                urlLongPressTimer.stop()
+                                if (longPressed) {
+                                    longPressed = false
+                                    return
+                                }
                                 var act = compositor.gesturePreview
                                 compositor.gesturePreview = ""
                                 if (act === "back") {
@@ -1357,14 +3115,17 @@ WaylandCompositor {
                                 } else if (!dragged) {
                                     compositor.drawerOpen = false
                                     compositor.webInputOpen = false
-                                    compositor.addressSheetOpen = true
                                     urlInput.text = compositor.currentUrl
+                                    compositor.urlReplaceOnNextType = true
+                                    compositor.addressSheetOpen = true
                                     urlInput.forceActiveFocus()
                                     urlInput.selectAll()
                                 }
                             }
 
                             onCanceled: {
+                                urlLongPressTimer.stop()
+                                longPressed = false
                                 compositor.gesturePreview = ""
                             }
                         }
@@ -1537,7 +3298,7 @@ WaylandCompositor {
                 }
             }
 
-            // 7. Lazy-loaded Pure-QML Touch Keyboard (zero scene-graph overhead when closed!)
+            // 7. Fallback Pure-QML Touch Keyboard (ONLY loaded if native Sailfish OS Maliit IM is unavailable)
             Loader {
                 id: touchKeyboardLoader
                 z: 100
@@ -1545,7 +3306,7 @@ WaylandCompositor {
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 height: active ? Math.round(236 * hostWin.s) : 0
-                active: compositor.addressSheetOpen || compositor.webInputOpen
+                active: !compositor.nativeImAvailable && (compositor.addressSheetOpen || compositor.webInputOpen || (compositor.bookmarksSheetOpen && compositor.bmInputTarget.length > 0))
                 sourceComponent: touchKeyboardComponent
             }
 
@@ -1579,7 +3340,15 @@ WaylandCompositor {
                 function typeChar(ch) {
                     var out = shiftOn ? ch.toUpperCase() : ch
                     if (shiftOn) shiftOn = false
-                    if (compositor.addressSheetOpen) {
+                    if (compositor.bookmarksSheetOpen && compositor.bmInputTarget.length > 0) {
+                        if (compositor.bmInputTarget === "folderName") {
+                            compositor.bmFolderNameInput = compositor.bmFolderNameInput + out
+                        } else if (compositor.bmInputTarget === "pageTitle") {
+                            compositor.bmPageTitleInput = compositor.bmPageTitleInput + out
+                        } else if (compositor.bmInputTarget === "pageUrl") {
+                            compositor.bmPageUrlInput = compositor.bmPageUrlInput + out
+                        }
+                    } else if (compositor.addressSheetOpen) {
                         urlInput.text = urlInput.text + out
                     } else if (compositor.webInputOpen) {
                         compositor.bridgeRequest("POST", "/text", { "text": out, "enter": false }, null)
@@ -1587,7 +3356,15 @@ WaylandCompositor {
                 }
 
                 function doBackspace() {
-                    if (compositor.addressSheetOpen) {
+                    if (compositor.bookmarksSheetOpen && compositor.bmInputTarget.length > 0) {
+                        if (compositor.bmInputTarget === "folderName" && compositor.bmFolderNameInput.length > 0) {
+                            compositor.bmFolderNameInput = compositor.bmFolderNameInput.slice(0, -1)
+                        } else if (compositor.bmInputTarget === "pageTitle" && compositor.bmPageTitleInput.length > 0) {
+                            compositor.bmPageTitleInput = compositor.bmPageTitleInput.slice(0, -1)
+                        } else if (compositor.bmInputTarget === "pageUrl" && compositor.bmPageUrlInput.length > 0) {
+                            compositor.bmPageUrlInput = compositor.bmPageUrlInput.slice(0, -1)
+                        }
+                    } else if (compositor.addressSheetOpen) {
                         if (urlInput.text.length > 0) {
                             urlInput.text = urlInput.text.slice(0, urlInput.text.length - 1)
                         }
@@ -1598,7 +3375,13 @@ WaylandCompositor {
 
                 function doSubmit() {
                     accentPickerVisible = false
-                    if (compositor.addressSheetOpen) {
+                    if (compositor.bookmarksSheetOpen && compositor.bmInputTarget.length > 0) {
+                        if (compositor.bmFormMode === "add_page" && compositor.bmInputTarget === "pageTitle" && compositor.bmPageUrlInput.trim().length === 0) {
+                            compositor.bmInputTarget = "pageUrl"
+                        } else {
+                            compositor.submitBookmarkForm()
+                        }
+                    } else if (compositor.addressSheetOpen) {
                         compositor.navigateTo(urlInput.text)
                     } else if (compositor.webInputOpen) {
                         compositor.submitWebInput()

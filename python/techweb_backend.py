@@ -44,6 +44,45 @@ try:
 except ImportError:
     pyotherside = None
 
+try:
+    import parental_core  # type: ignore
+except ImportError:
+    import importlib.util as _ilu
+    _pc_path = Path(__file__).resolve().parent / "parental_core.py"
+    if _pc_path.is_file():
+        _spec = _ilu.spec_from_file_location("parental_core", str(_pc_path))
+        parental_core = _ilu.module_from_spec(_spec)  # type: ignore
+        assert _spec is not None and _spec.loader is not None
+        _spec.loader.exec_module(parental_core)  # type: ignore
+    else:
+        parental_core = None  # type: ignore
+
+try:
+    import search_engines  # type: ignore
+except ImportError:
+    import importlib.util as _ilu2
+    _se_path = Path(__file__).resolve().parent / "search_engines.py"
+    if _se_path.is_file():
+        _spec2 = _ilu2.spec_from_file_location("search_engines", str(_se_path))
+        search_engines = _ilu2.module_from_spec(_spec2)  # type: ignore
+        assert _spec2 is not None and _spec2.loader is not None
+        _spec2.loader.exec_module(search_engines)  # type: ignore
+    else:
+        search_engines = None  # type: ignore
+
+try:
+    import bookmarks_store  # type: ignore
+except ImportError:
+    import importlib.util as _ilu3
+    _bs_path = Path(__file__).resolve().parent / "bookmarks_store.py"
+    if _bs_path.is_file():
+        _spec3 = _ilu3.spec_from_file_location("bookmarks_store", str(_bs_path))
+        bookmarks_store = _ilu3.module_from_spec(_spec3)  # type: ignore
+        assert _spec3 is not None and _spec3.loader is not None
+        _spec3.loader.exec_module(bookmarks_store)  # type: ignore
+    else:
+        bookmarks_store = None  # type: ignore
+
 GITHUB_REPO_STABLE = "ihusky02/Tech-Web"
 GITHUB_REPO_ALPHA = "ihusky02/Tech-Web-alpha"
 GITHUB_REPO = GITHUB_REPO_STABLE
@@ -327,7 +366,7 @@ def restart_browser_after_update() -> Dict[str, Any]:
             time.sleep(0.5)
     except OSError:
         pass
-    return launch_url("https://duckduckgo.com", "", "Tech-Web", "")
+    return launch_url("", "", "Tech-Web", "")
 
 
 def set_update_channel(channel: str) -> Dict[str, str]:
@@ -784,9 +823,12 @@ def install_engine(force: bool = False) -> Dict[str, Any]:
     return {"ok": True}
 
 
-def _export_bookmarks_to_chromium() -> None:
+def _export_bookmarks_to_chromium(profile_slug: str = "default") -> None:
     """Sync Tech-Web bookmarks into Chromium's native Default/Bookmarks JSON file."""
-    bms = list_bookmarks()
+    if profile_slug == "child" and parental_core is not None:
+        bms = parental_core.ensure_child_bookmarks()
+    else:
+        bms = list_bookmarks()
     children = []
     now_us = str(int((time.time() + 11644473600) * 1_000_000))
     for idx, bm in enumerate(bms, start=10):
@@ -796,7 +838,7 @@ def _export_bookmarks_to_chromium() -> None:
             "id": str(idx),
             "name": str(bm.get("title") or bm.get("url") or "Bookmark"),
             "type": "url",
-            "url": str(bm.get("url") or "https://duckduckgo.com"),
+            "url": str(bm.get("url") or (search_engines.get_home_url() if search_engines is not None else "https://www.google.com")),
         })
     chrome_bm = {
         "checksum": "",
@@ -815,7 +857,8 @@ def _export_bookmarks_to_chromium() -> None:
         },
         "version": 1,
     }
-    dst = PROFILES_DIR / "default" / "Default" / "Bookmarks"
+    safe_prof = "child" if profile_slug == "child" else "default"
+    dst = PROFILES_DIR / safe_prof / "Default" / "Bookmarks"
     try:
         _write_json(dst, chrome_bm, mode=0o600)
     except Exception:
@@ -823,14 +866,41 @@ def _export_bookmarks_to_chromium() -> None:
 
 
 def normalize_url(raw: str) -> str:
+    if search_engines is not None:
+        return search_engines.normalize_url(raw)
     s = (raw or "").strip()
     if not s:
-        return "https://duckduckgo.com"
+        return "https://www.google.com"
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", s):
         return s
     if " " not in s and "." in s:
         return "https://" + s
-    return "https://duckduckgo.com/?q=" + urllib.parse.quote_plus(s)
+    return "https://www.google.com/search?q=" + urllib.parse.quote_plus(s)
+
+
+def get_search_engine_status() -> Dict[str, Any]:
+    lang = get_system_language()
+    if search_engines is not None:
+        return search_engines.get_configured_search_engine(lang=lang)
+    return {
+        "ok": True,
+        "engineId": "google",
+        "name": "Google",
+        "homeUrl": "https://www.google.com",
+        "searchUrl": "https://www.google.com/search?q={q}",
+        "configured": True,
+        "engines": [],
+    }
+
+
+def set_search_engine(engine_id: str) -> Dict[str, Any]:
+    if search_engines is None:
+        return {"ok": False, "error": "search_engines unavailable"}
+    if parental_core is not None:
+        pst = parental_core.get_status()
+        if pst.get("setupCompleted") and pst.get("isChild"):
+            return {"ok": False, "errorCode": "guardian_pin_required", "error": "Unlock Guardian Zone in TechApps Settings to change search engine in Child mode."}
+    return search_engines.set_configured_search_engine(engine_id, lang=get_system_language())
 
 
 def launch_url(
@@ -847,9 +917,10 @@ def launch_url(
     if not launcher:
         return {"ok": False, "errorCode": "launcher_missing", "error": "techweb-launch.sh missing."}
 
+    active_prof = parental_core.get_active_chromium_profile() if parental_core is not None else "default"
     target = normalize_url(url)
     if not webapp_id:
-        _export_bookmarks_to_chromium()
+        _export_bookmarks_to_chromium(active_prof)
 
     settings = _read_json(SETTINGS_FILE, {})
     effective_ua = ua_mode if ua_mode in ("mobile", "desktop") else str(settings.get("defaultUa") or "mobile")
@@ -857,6 +928,7 @@ def launch_url(
     cmd = [
         "sh",
         str(launcher),
+        "--profile", active_prof,
         "--url", target,
         "--title", title or "Tech-Web",
         "--ua", effective_ua,
@@ -977,11 +1049,77 @@ def remove_webapp_shortcut(webapp_id: str) -> Dict[str, Any]:
 
 def list_bookmarks() -> List[Dict[str, Any]]:
     _ensure_dirs()
+    if parental_core is not None and parental_core.get_active_chromium_profile() == "child":
+        return parental_core.ensure_child_bookmarks()
     bms = _read_json(BOOKMARKS_FILE, None)
     if not isinstance(bms, list):
         bms = [dict(b) for b in DEFAULT_BOOKMARKS]
         _write_json(BOOKMARKS_FILE, bms, mode=0o600)
     return [b for b in bms if not b.get("deleted")]
+
+
+# --- Parental Control & Profile Helpers (settings live in TechApps -> Tech-Web) ---
+
+def get_parental_status() -> Dict[str, Any]:
+    if parental_core is None:
+        return {"ok": True, "setupCompleted": True, "activeProfile": "adult", "isChild": False, "pinConfigured": False}
+    return parental_core.get_status()
+
+
+def complete_initial_profile_setup(profile: str, pin: str = "", search_engine: str = "") -> Dict[str, Any]:
+    if parental_core is None:
+        return {"ok": False, "error": "parental_core unavailable"}
+    res = parental_core.complete_initial_setup(profile, pin)
+    if res.get("ok") and search_engines is not None:
+        chosen = str(search_engine or "").strip().lower()
+        if not search_engines.is_valid_engine_id(chosen):
+            chosen = search_engines.DEFAULT_SEARCH_ENGINE_ID
+        se_res = search_engines.set_configured_search_engine(chosen, lang=get_system_language())
+        if se_res.get("ok"):
+            res["searchEngine"] = se_res["engineId"]
+            res["searchEngineName"] = se_res["name"]
+            res["searchEngineHomeUrl"] = se_res["homeUrl"]
+    return res
+
+
+def switch_profile_quick(target_profile: str, pin: str = "") -> Dict[str, Any]:
+    if parental_core is None:
+        return {"ok": False, "error": "parental_core unavailable"}
+    return parental_core.switch_profile(target_profile, pin=pin, context="hub_switch")
+
+
+def open_techapps_settings() -> Dict[str, Any]:
+    """Open Sailfish OS Settings -> System -> TechApps (where Tech-Web parental settings live)."""
+    try:
+        if shutil.which("dbus-send"):
+            res = subprocess.run(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--type=method_call",
+                    "--dest=com.jolla.settings",
+                    "/com/jolla/settings/ui",
+                    "com.jolla.settings.ui.showPage",
+                    "string:system_settings/system/techapps",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if res.returncode == 0:
+                return {"ok": True, "transport": "dbus"}
+        if shutil.which("jolla-settings"):
+            subprocess.Popen(
+                ["jolla-settings"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"ok": True, "transport": "jolla-settings"}
+        return {"ok": False, "error": "Settings app unavailable"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def _load_all_bookmarks_raw() -> List[Dict[str, Any]]:
@@ -993,7 +1131,18 @@ def _load_all_bookmarks_raw() -> List[Dict[str, Any]]:
     return bms
 
 
-def add_bookmark(title: str, url: str, folder: str = "Bookmarks") -> Dict[str, Any]:
+def get_bookmarks_tree() -> Dict[str, Any]:
+    if bookmarks_store is not None:
+        if parental_core is not None and parental_core.get_active_chromium_profile() == "child":
+            return bookmarks_store.get_bookmarks_tree(child_bookmarks=parental_core.ensure_child_bookmarks())
+        return bookmarks_store.get_bookmarks_tree()
+    bms = list_bookmarks()
+    return {"ok": True, "readOnly": False, "folders": [], "bookmarks": bms, "rootBookmarks": bms, "folderBookmarks": {}}
+
+
+def add_bookmark(title: str, url: str, folder: str = "") -> Dict[str, Any]:
+    if bookmarks_store is not None:
+        return bookmarks_store.add_bookmark(title, url, folder=folder)
     clean_url = normalize_url(url)
     clean_title = (title or "").strip() or clean_url
     bms = _load_all_bookmarks_raw()
@@ -1001,7 +1150,7 @@ def add_bookmark(title: str, url: str, folder: str = "Bookmarks") -> Dict[str, A
     for bm in bms:
         if bm.get("url") == clean_url:
             bm["title"] = clean_title
-            bm["folder"] = (folder or "Bookmarks").strip()
+            bm["folder"] = (folder or "").strip()
             bm["deleted"] = False
             bm["updatedAt"] = now
             _write_json(BOOKMARKS_FILE, bms, mode=0o600)
@@ -1010,7 +1159,7 @@ def add_bookmark(title: str, url: str, folder: str = "Bookmarks") -> Dict[str, A
         "id": "bm_" + secrets.token_hex(6),
         "title": clean_title,
         "url": clean_url,
-        "folder": (folder or "Bookmarks").strip(),
+        "folder": (folder or "").strip(),
         "updatedAt": now,
     }
     bms.insert(0, entry)
@@ -1019,6 +1168,8 @@ def add_bookmark(title: str, url: str, folder: str = "Bookmarks") -> Dict[str, A
 
 
 def delete_bookmark(bm_id: str) -> Dict[str, Any]:
+    if bookmarks_store is not None:
+        return bookmarks_store.delete_bookmark(bm_id)
     bms = _load_all_bookmarks_raw()
     now = int(time.time())
     for bm in bms:
