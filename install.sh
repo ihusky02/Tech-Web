@@ -96,6 +96,11 @@ if ! command -v sailfish-qml >/dev/null 2>&1; then
         || zypper --non-interactive install libsailfishapp-launcher pyotherside-qml-plugin-python3-qt5 || true
 fi
 
+# Install/update shared Sailfish OS Settings > System > TechApps hub and register Tech-Web plugin
+if [ -f "${APP_DIR}/techapps-settings/install-techapps-hub.sh" ]; then
+    sh "${APP_DIR}/techapps-settings/install-techapps-hub.sh" "${APP_DIR}/techapps-settings"
+fi
+
 # Refresh desktop & icon caches
 update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
