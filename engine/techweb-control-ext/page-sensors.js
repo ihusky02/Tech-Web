@@ -4,6 +4,152 @@
   if (window.__techWebSensorsHooked) return;
   window.__techWebSensorsHooked = true;
 
+  // 0. True Mobile Client Hints (navigator.userAgentData / maxTouchPoints) + TikTok Full-Web Compatibility
+  try {
+    const isTikTok = /(?:^|\.)tiktok\.com$/i.test(String(location.hostname || ""));
+    const DESKTOP_UA_STR = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    const mobileBrands = [
+      { brand: "Chromium", version: "131" },
+      { brand: "Not_A Brand", version: "24" }
+    ];
+    const fullBrands = [
+      { brand: "Chromium", version: "131.0.0.0" },
+      { brand: "Not_A Brand", version: "24.0.0.0" }
+    ];
+    if (isTikTok) {
+      // Match our DNR Desktop Chrome headers on tiktok.com so TikTok renders full search results & in-browser login
+      const desktopUaData = {
+        brands: mobileBrands,
+        mobile: false,
+        platform: "Linux",
+        getHighEntropyValues: function () {
+          return Promise.resolve({
+            brands: mobileBrands,
+            fullVersionList: fullBrands,
+            mobile: false,
+            model: "",
+            platform: "Linux",
+            platformVersion: "6.6.0",
+            architecture: "x86",
+            bitness: "64",
+            uaFullVersion: "131.0.0.0",
+            wow64: false
+          });
+        },
+        toJSON: function () {
+          return { brands: mobileBrands, mobile: false, platform: "Linux" };
+        }
+      };
+      try {
+        Object.defineProperty(Navigator.prototype, "userAgent", {
+          configurable: true,
+          get: function () { return DESKTOP_UA_STR; }
+        });
+      } catch (e) {}
+      try {
+        Object.defineProperty(Navigator.prototype, "platform", {
+          configurable: true,
+          get: function () { return "Linux x86_64"; }
+        });
+      } catch (e) {}
+      try {
+        Object.defineProperty(Navigator.prototype, "userAgentData", {
+          configurable: true,
+          get: function () { return desktopUaData; }
+        });
+      } catch (e) {}
+    } else if (/Mobile|Android/i.test(String(navigator.userAgent || ""))) {
+      const fakeUaData = {
+        brands: mobileBrands,
+        mobile: true,
+        platform: "Android",
+        getHighEntropyValues: function () {
+          return Promise.resolve({
+            brands: mobileBrands,
+            fullVersionList: fullBrands,
+            mobile: true,
+            model: "Pixel 8",
+            platform: "Android",
+            platformVersion: "14.0.0",
+            architecture: "arm",
+            bitness: "64",
+            uaFullVersion: "131.0.0.0",
+            wow64: false
+          });
+        },
+        toJSON: function () {
+          return { brands: mobileBrands, mobile: true, platform: "Android" };
+        }
+      };
+      try {
+        Object.defineProperty(Navigator.prototype, "userAgentData", {
+          configurable: true,
+          get: function () { return fakeUaData; }
+        });
+      } catch (e) {}
+      try {
+        if (!navigator.maxTouchPoints || navigator.maxTouchPoints < 5) {
+          Object.defineProperty(Navigator.prototype, "maxTouchPoints", {
+            configurable: true,
+            get: function () { return 5; }
+          });
+        }
+      } catch (e) {}
+    }
+
+    // Prevent TikTok / social sites from breaking search & login with intent://, snssdk1233://, or onelink.me traps
+    const APP_SCHEME_RE = /^(?:intent|snssdk\d*|tiktok|musically|market):\/\//i;
+    const ONELINK_TRAP_RE = /^https?:\/\/(?:snssdk\d*|tiktok|m|www)\.onelink\.me\//i;
+    function resolveTikTokTrap(rawUrl) {
+      const s = String(rawUrl || "");
+      try {
+        if (ONELINK_TRAP_RE.test(s) || (/\.onelink\.me\//i.test(s) && /tiktok|snssdk/i.test(s))) {
+          const parsed = new URL(s);
+          const afDp = parsed.searchParams.get("af_dp") || "";
+          let kw = parsed.searchParams.get("keyword") || parsed.searchParams.get("search_keyword") || "";
+          if (afDp && afDp.indexOf("?") >= 0) {
+            const dp = new URLSearchParams(afDp.slice(afDp.indexOf("?") + 1));
+            if (!kw) kw = dp.get("keyword") || dp.get("search_keyword") || "";
+          }
+          if (kw) return "https://www.tiktok.com/search?q=" + encodeURIComponent(kw);
+          if (/search/i.test(afDp)) return "https://www.tiktok.com/search";
+          if (/login|signin|auth/i.test(afDp) || /login|signin|auth/i.test(s)) return "https://www.tiktok.com/login/phone-or-email/email";
+          const canon = parsed.searchParams.get("canonical") || "";
+          if (/^https?:\/\/(?:www\.|m\.)?tiktok\.com\//i.test(canon)) return canon;
+          return "https://www.tiktok.com/foryou";
+        }
+        if (APP_SCHEME_RE.test(s)) {
+          if (/^snssdk\d*:\/\/search/i.test(s) && s.indexOf("?") >= 0) {
+            const dp = new URLSearchParams(s.slice(s.indexOf("?") + 1));
+            const kw = dp.get("keyword") || dp.get("search_keyword") || "";
+            if (kw) return "https://www.tiktok.com/search?q=" + encodeURIComponent(kw);
+            return "https://www.tiktok.com/search";
+          }
+          if (/login|signin|auth/i.test(s)) return "https://www.tiktok.com/login/phone-or-email/email";
+        }
+      } catch (e) {}
+      return "";
+    }
+    const origOpen = window.open;
+    if (typeof origOpen === "function") {
+      window.open = function (url) {
+        const s = String(url || "");
+        const resolved = resolveTikTokTrap(s);
+        if (resolved) {
+          location.href = resolved;
+          return null;
+        }
+        if (APP_SCHEME_RE.test(s) || /play\.google\.com\/store\/apps\/details\?.*id=com\.zhiliaoapp/i.test(s)) {
+          if (/(?:^|\.)tiktok\.com$/i.test(location.hostname || "")) {
+            location.href = "https://www.tiktok.com/login/phone-or-email/email";
+          }
+          return null;
+        }
+        return origOpen.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+
   let reqSeq = 1;
   const pending = new Map();
 

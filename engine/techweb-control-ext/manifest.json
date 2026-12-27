@@ -32,6 +32,12 @@
       "run_at": "document_start"
     },
     {
+      "matches": ["https://tiktok.com/*", "https://*.tiktok.com/*"],
+      "css": ["tiktok-fix.css"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
       "matches": ["<all_urls>"],
       "js": ["page-sensors.js"],
       "run_at": "document_start",

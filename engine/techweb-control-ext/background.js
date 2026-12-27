@@ -5,8 +5,205 @@ importScripts("config.js");
 const BRIDGE = (typeof TECHWEB_BRIDGE_URL === "string" && TECHWEB_BRIDGE_URL)
   ? TECHWEB_BRIDGE_URL
   : "http://127.0.0.1:19223";
+const IS_CHILD = (typeof TECHWEB_IS_CHILD === "boolean") ? TECHWEB_IS_CHILD : false;
+const BLOCK_INTERNAL = (typeof TECHWEB_BLOCK_INTERNAL === "boolean") ? TECHWEB_BLOCK_INTERNAL : true;
+const HOME_URL = (typeof TECHWEB_HOME_URL === "string" && TECHWEB_HOME_URL)
+  ? TECHWEB_HOME_URL
+  : "https://www.google.com";
+let currentViewportMode = (typeof TECHWEB_VIEWPORT_MODE === "string" && TECHWEB_VIEWPORT_MODE === "desktop")
+  ? "desktop"
+  : "mobile";
+
+const MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+const DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MOBILE_ZOOM = 1.30; // 500 DIP kiosk floor / 1.30 ~= 385 CSS px (standard smartphone viewport!)
+const DESKTOP_ZOOM = 1.0;
+const DNR_UA_RULE_ID = 9001;
+const DNR_TIKTOK_RULE_ID = 9002;
+
+function isTikTokHostUrl(u) {
+  try {
+    return /(?:^|\.)tiktok\.com$/i.test(new URL(String(u || "")).hostname || "");
+  } catch (e) {
+    return false;
+  }
+}
+
+async function syncViewportHeaders(mode) {
+  if (!chrome.declarativeNetRequest || !chrome.declarativeNetRequest.updateDynamicRules) return;
+  const isMobile = mode !== "desktop";
+  const reqHeaders = isMobile
+    ? [
+        { header: "User-Agent", operation: "set", value: MOBILE_UA },
+        { header: "Sec-CH-UA-Mobile", operation: "set", value: "?1" },
+        { header: "Sec-CH-UA-Platform", operation: "set", value: '"Android"' },
+        { header: "Sec-CH-UA-Platform-Version", operation: "set", value: '"14.0.0"' },
+        { header: "Sec-CH-UA-Model", operation: "set", value: '"Pixel 8"' },
+        { header: "Viewport-Width", operation: "set", value: "385" }
+      ]
+    : [
+        { header: "User-Agent", operation: "set", value: DESKTOP_UA },
+        { header: "Sec-CH-UA-Mobile", operation: "set", value: "?0" },
+        { header: "Sec-CH-UA-Platform", operation: "set", value: '"Linux"' },
+        { header: "Sec-CH-UA-Model", operation: "remove" },
+        { header: "Viewport-Width", operation: "remove" }
+      ];
+  // TikTok deliberately blocks search results & browser login on Mobile UA (forcing app/onelink traps);
+  // override tiktok.com with clean Desktop Chrome UA + Client Hints so full search & login work natively in-browser!
+  const tiktokHeaders = [
+    { header: "User-Agent", operation: "set", value: DESKTOP_UA },
+    { header: "Sec-CH-UA-Mobile", operation: "set", value: "?0" },
+    { header: "Sec-CH-UA-Platform", operation: "set", value: '"Linux"' },
+    { header: "Sec-CH-UA-Model", operation: "remove" },
+    { header: "Viewport-Width", operation: "remove" }
+  ];
+  const allTypes = [
+    "main_frame", "sub_frame", "xmlhttprequest", "script",
+    "stylesheet", "image", "font", "media", "other"
+  ];
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: [DNR_UA_RULE_ID, DNR_TIKTOK_RULE_ID],
+      addRules: [
+        {
+          id: DNR_UA_RULE_ID,
+          priority: 2,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: reqHeaders
+          },
+          condition: {
+            urlFilter: "|http",
+            resourceTypes: allTypes
+          }
+        },
+        {
+          id: DNR_TIKTOK_RULE_ID,
+          priority: 5,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: tiktokHeaders
+          },
+          condition: {
+            requestDomains: ["tiktok.com"],
+            resourceTypes: allTypes
+          }
+        }
+      ]
+    });
+  } catch (e) {}
+}
+
+async function applyTabZoom(tabId, knownUrl) {
+  if (!chrome.tabs || typeof chrome.tabs.setZoom !== "function") return;
+  let tabUrl = String(knownUrl || "");
+  if (!tabUrl) {
+    try {
+      const t = await chrome.tabs.get(tabId);
+      tabUrl = String((t && t.url) || "");
+    } catch (e) {}
+  }
+  // Keep tiktok.com at 1.0x (500 CSS px) so TikTok's full web search & 483px login modal fit 100% on screen
+  const targetZoom = (currentViewportMode === "desktop" || isTikTokHostUrl(tabUrl)) ? DESKTOP_ZOOM : MOBILE_ZOOM;
+  try {
+    await chrome.tabs.setZoomSettings(tabId, { mode: "automatic", scope: "per-tab" }).catch(() => {});
+    const cur = await chrome.tabs.getZoom(tabId).catch(() => 0);
+    if (Math.abs(Number(cur || 0) - targetZoom) > 0.02) {
+      await chrome.tabs.setZoom(tabId, targetZoom).catch(() => {});
+    }
+  } catch (e) {}
+}
+
+async function setViewportMode(mode, reloadActive) {
+  currentViewportMode = (mode === "desktop") ? "desktop" : "mobile";
+  await syncViewportHeaders(currentViewportMode);
+  try {
+    const allTabs = await chrome.tabs.query({ currentWindow: true });
+    for (const t of allTabs) {
+      await applyTabZoom(t.id);
+    }
+    if (reloadActive) {
+      const active = await getActiveTab();
+      if (active) {
+        await chrome.tabs.reload(active.id, { bypassCache: true }).catch(() => {});
+      }
+    }
+  } catch (e) {}
+}
+
+function resolveTikTokAppTrapUrl(u) {
+  const s = String(u || "");
+  if (!s) return "";
+  const isOneLink = /^https?:\/\/(?:snssdk\d*|tiktok|m|www)\.onelink\.me\//i.test(s)
+    || (/^https?:\/\/[^/]*\.onelink\.me\//i.test(s) && /tiktok|snssdk/i.test(s));
+  const isTrap = isOneLink
+    || /^https?:\/\/(?:www\.|m\.)?tiktok\.com\/(?:download(?:-link)?|activity\/download)/i.test(s)
+    || /^https?:\/\/play\.google\.com\/store\/apps\/details\?.*id=com\.zhiliaoapp\.musically/i.test(s)
+    || /^https?:\/\/(?:www\.)?tiktok\.com\/.*(?:open_app|launch_app)=1/i.test(s);
+  if (!isTrap) return "";
+
+  try {
+    const parsed = new URL(s);
+    const afDp = parsed.searchParams.get("af_dp") || "";
+    const canonical = parsed.searchParams.get("canonical") || "";
+    let keyword = parsed.searchParams.get("keyword") || parsed.searchParams.get("search_keyword") || "";
+    let paramsUrl = "";
+    if (afDp) {
+      const qIdx = afDp.indexOf("?");
+      if (qIdx >= 0) {
+        const dpParams = new URLSearchParams(afDp.slice(qIdx + 1));
+        if (!keyword) keyword = dpParams.get("keyword") || dpParams.get("search_keyword") || "";
+        paramsUrl = dpParams.get("params_url") || "";
+      }
+      if (/^snssdk\d*:\/\/search/i.test(afDp) || keyword) {
+        return keyword
+          ? ("https://www.tiktok.com/search?q=" + encodeURIComponent(keyword))
+          : "https://www.tiktok.com/search";
+      }
+      if (/login|signin|auth/i.test(afDp)) {
+        return "https://www.tiktok.com/login/phone-or-email/email";
+      }
+      const vidMatch = afDp.match(/\/(?:aweme\/)?detail\/(\d+)/i);
+      if (vidMatch && vidMatch[1]) {
+        return "https://www.tiktok.com/video/" + vidMatch[1];
+      }
+    }
+    if (keyword) {
+      return "https://www.tiktok.com/search?q=" + encodeURIComponent(keyword);
+    }
+    if (/login|signin|auth/i.test(s)) {
+      return "https://www.tiktok.com/login/phone-or-email/email";
+    }
+    if (/^https?:\/\/(?:www\.|m\.)?tiktok\.com\//i.test(canonical)) {
+      return canonical;
+    }
+    if (/^https?:\/\/(?:www\.|m\.)?tiktok\.com\//i.test(paramsUrl)) {
+      return paramsUrl;
+    }
+  } catch (e) {}
+  return "https://www.tiktok.com/foryou";
+}
+
+const BLOCKED_INTERNAL_PREFIXES = [
+  "chrome://settings",
+  "chrome://extensions",
+  "chrome://flags",
+  "chrome://policy",
+  "chrome://inspect",
+  "chrome://net-internals",
+  "chrome://chrome-urls",
+  "chrome-extension://",
+  "view-source:"
+];
 
 let polling = false;
+const lastLoggedUrlByTab = new Map();
+
+function isBlockedInternalUrl(u) {
+  if (!IS_CHILD || !BLOCK_INTERNAL || !u) return false;
+  const low = String(u).trim().toLowerCase();
+  return BLOCKED_INTERNAL_PREFIXES.some((p) => low.startsWith(p));
+}
 
 async function postJson(path, body) {
   try {
@@ -69,7 +266,7 @@ async function executeCommand(cmd) {
         if (tab) await chrome.tabs.reload(tab.id);
         break;
       case "newtab": {
-        const opts = { url: cmd.url || "https://duckduckgo.com", active: true };
+        const opts = { url: cmd.url || HOME_URL, active: true };
         if (tab && typeof tab.windowId === "number") {
           opts.windowId = tab.windowId;
         }
@@ -77,7 +274,7 @@ async function executeCommand(cmd) {
         break;
       }
       case "openapp": {
-        const targetUrl = String(cmd.url || "https://duckduckgo.com");
+        const targetUrl = String(cmd.url || HOME_URL);
         let targetHost = "";
         try {
           targetHost = new URL(targetUrl).hostname.replace(/^www\./, "").toLowerCase();
@@ -116,6 +313,9 @@ async function executeCommand(cmd) {
           await chrome.tabs.sendMessage(tab.id, cmd).catch(() => {});
         }
         return;
+      case "viewport_mode":
+        await setViewportMode(String(cmd.mode || "mobile"), cmd.reload !== false);
+        break;
       case "capture_calendar": {
         let captured = null;
         if (tab) {
@@ -166,7 +366,41 @@ async function pollLoop() {
   }
 }
 
-chrome.tabs.onUpdated.addListener((_id, info) => {
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  const curUrl = String(info.url || (tab && tab.url) || "");
+  const tiktokWebDest = curUrl ? resolveTikTokAppTrapUrl(curUrl) : "";
+  if (tiktokWebDest) {
+    chrome.tabs.update(tabId, { url: tiktokWebDest }).catch(() => {});
+    return;
+  }
+  if ((info.status === "loading" || info.status === "complete") && /^https?:\/\//i.test(curUrl)) {
+    applyTabZoom(tabId, curUrl);
+  }
+  if (IS_CHILD && curUrl) {
+    if (isBlockedInternalUrl(curUrl)) {
+      postJson("/ext/bypass", { context: "internal_page", details: curUrl });
+      postJson("/ext/visit", {
+        url: curUrl,
+        title: "Blocked internal page",
+        status: "blocked",
+        reason: "internal_url_blocked"
+      });
+      chrome.tabs.update(tabId, { url: HOME_URL }).catch(() => {});
+      return;
+    }
+    if ((info.status === "complete" || info.url) && /^https?:\/\//i.test(curUrl)) {
+      const prev = lastLoggedUrlByTab.get(tabId) || "";
+      if (info.status === "complete" || curUrl !== prev) {
+        lastLoggedUrlByTab.set(tabId, curUrl);
+        postJson("/ext/visit", {
+          url: curUrl,
+          title: String((tab && tab.title) || ""),
+          status: "allowed",
+          reason: ""
+        });
+      }
+    }
+  }
   if (info.url) postJson("/ext/calendar", { hasEvent: false });
   if (info.status || info.title || info.url) pushTabsState();
 });
@@ -174,8 +408,21 @@ chrome.tabs.onActivated.addListener(() => {
   postJson("/ext/calendar", { hasEvent: false });
   pushTabsState();
 });
-chrome.tabs.onCreated.addListener(() => pushTabsState());
-chrome.tabs.onRemoved.addListener(() => pushTabsState());
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab && typeof tab.id === "number") {
+    const pending = String(tab.pendingUrl || tab.url || "");
+    const tiktokWebDest = pending ? resolveTikTokAppTrapUrl(pending) : "";
+    if (tiktokWebDest) {
+      chrome.tabs.update(tab.id, { url: tiktokWebDest }).catch(() => {});
+    }
+    applyTabZoom(tab.id);
+  }
+  pushTabsState();
+});
+chrome.tabs.onRemoved.addListener((tabId) => {
+  lastLoggedUrlByTab.delete(tabId);
+  pushTabsState();
+});
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
@@ -195,6 +442,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
     } else {
       postJson("/ext/calendar", { hasEvent: false });
+    }
+  } else if (msg.type === "longpress_action") {
+    if (sender && sender.tab && sender.tab.active === false) return;
+    if (msg.url) {
+      postJson("/ext/longpress", {
+        url: String(msg.url || ""),
+        title: String(msg.title || ""),
+        isLink: !!msg.isLink
+      });
     }
   } else if (msg.type === "nav") {
     executeCommand({ action: msg.dir === "forward" ? "forward" : "back" });
@@ -245,5 +501,9 @@ if (chrome.scripting && chrome.scripting.registerContentScripts) {
   }]).catch(() => {});
 }
 
+syncViewportHeaders(currentViewportMode);
+chrome.tabs.query({ currentWindow: true }).then((tabs) => {
+  for (const t of tabs) applyTabZoom(t.id);
+}).catch(() => {});
 pushTabsState();
 pollLoop();

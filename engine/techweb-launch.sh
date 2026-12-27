@@ -30,7 +30,7 @@ WIDEVINE_HOST="${ENGINE_DIR}/widevine"
 CRASH_STATE="${DATA_DIR}/gpu_crash_count"
 LOG_FILE="${DATA_DIR}/engine_last.log"
 
-URL="https://duckduckgo.com"
+URL=""
 URL_EXPLICIT="false"
 PROFILE_NAME="default"
 WEBAPP_ID=""
@@ -38,6 +38,7 @@ TITLE="Tech-Web"
 GPU_MODE="auto"
 SCALE_FACTOR=""
 UA_MODE="mobile"
+UA_EXPLICIT="false"
 WINDOW_W="1080"
 WINDOW_H="2340"
 
@@ -49,7 +50,7 @@ while [ $# -gt 0 ]; do
         --title)     TITLE="${2:-Tech-Web}"; shift 2 ;;
         --gpu)       GPU_MODE="${2:-auto}"; shift 2 ;;
         --scale)     SCALE_FACTOR="${2:-}"; shift 2 ;;
-        --ua)        UA_MODE="${2:-mobile}"; shift 2 ;;
+        --ua)        UA_MODE="${2:-mobile}"; UA_EXPLICIT="true"; shift 2 ;;
         --width)     WINDOW_W="${2:-1080}"; shift 2 ;;
         --height)    WINDOW_H="${2:-2340}"; shift 2 ;;
         *)           shift ;;
@@ -74,9 +75,70 @@ if [ ! -x "${ROOTFS}/usr/bin/chromium" ]; then
     exit 2
 fi
 
-# Share the default authenticated profile across Browser and WebApps (YouTube Music, YouTube,
-# Google Drive, etc.) so signing in to Google once works everywhere and avoids spawning extra
-# 750 MB Chromium instances.
+# Resolve configured default search engine home URL (Google is default) and default viewport mode (mobile)
+SEARCH_HOME_URL="https://www.google.com"
+eval "$(python3 - "$SETTINGS_JSON" "$UA_MODE" "$UA_EXPLICIT" << 'PY' 2>/dev/null || true
+import json, os, shlex, sys
+homes = {
+    "google": "https://www.google.com",
+    "duckduckgo": "https://duckduckgo.com",
+    "startpage": "https://www.startpage.com",
+    "brave": "https://search.brave.com",
+    "ecosia": "https://www.ecosia.org",
+    "qwant": "https://www.qwant.com",
+    "bing": "https://www.bing.com",
+}
+sfile, cur_ua, ua_exp = sys.argv[1:4]
+home = homes["google"]
+ua_out = cur_ua if cur_ua in ("mobile", "desktop") else "mobile"
+if os.path.isfile(sfile):
+    try:
+        s = json.load(open(sfile, "r", encoding="utf-8"))
+        eid = str(s.get("searchEngine") or "").strip().lower()
+        if eid in homes:
+            home = homes[eid]
+        if ua_exp != "true":
+            saved_ua = str(s.get("defaultUa") or "").strip().lower()
+            if saved_ua in ("mobile", "desktop"):
+                ua_out = saved_ua
+    except Exception:
+        pass
+print(f"SEARCH_HOME_URL={shlex.quote(home)}")
+print(f"UA_MODE={shlex.quote(ua_out)}")
+PY
+)"
+if [ -z "$URL" ]; then
+    URL="$SEARCH_HOME_URL"
+fi
+
+# Enforce active Parental Control profile (child mode cannot be bypassed via --profile or WebApp shortcuts)
+IS_CHILD_BOOL="false"
+BLOCK_INTERNAL_BOOL="true"
+eval "$(python3 - "$DATA_DIR" "$PROFILE_NAME" << 'PY' 2>/dev/null || true
+import json, os, shlex, sys
+data_dir, req_prof = sys.argv[1:3]
+pol_path = os.path.join(data_dir, "parental_policy.json")
+prof = req_prof or "default"
+is_child = False
+block_internal = True
+if os.path.isfile(pol_path):
+    try:
+        pol = json.load(open(pol_path, "r", encoding="utf-8"))
+        if isinstance(pol, dict):
+            if pol.get("activeProfile") == "child":
+                prof = "child"
+                is_child = True
+            block_internal = bool(pol.get("blockInternalPages", True))
+    except Exception:
+        pass
+print(f"PROFILE_NAME={shlex.quote(prof)}")
+print(f"IS_CHILD_BOOL={'true' if is_child else 'false'}")
+print(f"BLOCK_INTERNAL_BOOL={'true' if block_internal else 'false'}")
+PY
+)"
+
+# Share the active profile's authenticated session across Browser and WebApps, while keeping
+# Adult (default) and Child (child) profiles strictly isolated on disk.
 USER_DATA_HOST="${PROFILES_DIR}/${PROFILE_NAME}"
 mkdir -p "$USER_DATA_HOST"
 
@@ -118,6 +180,7 @@ for item in (bcp47, lang, "en-US", "en"):
 accept_langs = ",".join(langs)
 lang_env = ":".join([f"{lang}_{region}" if region else lang, lang, "en_US", "en"])
 
+print(f"RESOLVED_UI_LANG={shlex.quote(lang)}")
 print(f"RESOLVED_BCP47={shlex.quote(bcp47)}")
 print(f"RESOLVED_ACCEPT_LANGS={shlex.quote(accept_langs)}")
 print(f"RESOLVED_POSIX_LOCALE={shlex.quote(posix_loc)}")
@@ -245,7 +308,8 @@ if [ -d "${SCRIPT_DIR}/techweb-control-ext" ]; then
     rm -rf "$EXT_DIR"
     mkdir -p "$EXT_DIR"
     cp -r "${SCRIPT_DIR}/techweb-control-ext/"* "$EXT_DIR/"
-    printf 'const TECHWEB_BRIDGE_URL = "http://127.0.0.1:%s";\n' "$BRIDGE_PORT" > "${EXT_DIR}/config.js"
+    printf 'const TECHWEB_BRIDGE_URL = "http://127.0.0.1:%s";\nconst TECHWEB_IS_CHILD = %s;\nconst TECHWEB_BLOCK_INTERNAL = %s;\nconst TECHWEB_HOME_URL = "%s";\nconst TECHWEB_VIEWPORT_MODE = "%s";\n' \
+        "$BRIDGE_PORT" "$IS_CHILD_BOOL" "$BLOCK_INTERNAL_BOOL" "$SEARCH_HOME_URL" "$UA_MODE" > "${EXT_DIR}/config.js"
     # Keep MV3 manifest version in sync with VERSION and invalidate stale Service Worker ScriptCache
     # whenever extension files change (never touches cookies, logins, bookmarks, or browsing history).
     python3 - "${EXT_DIR}" "${SCRIPT_DIR}/../VERSION" "${USER_DATA_HOST}" << 'PY' 2>/dev/null || true
@@ -370,7 +434,9 @@ for entry in os.listdir("/proc"):
         except Exception:
             pass
 PY
-    python3 "${SCRIPT_DIR}/techweb-control-bridge.py" "$BRIDGE_PORT" "$URL" "$TITLE" >>"$LOG_FILE" 2>&1 &
+    XDG_RUNTIME_DIR="${HOST_XDG_RT}" \
+    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${HOST_XDG_RT}/dbus/user_bus_socket}" \
+        python3 "${SCRIPT_DIR}/techweb-control-bridge.py" "$BRIDGE_PORT" "$URL" "$TITLE" "$PROFILE_NAME" >>"$LOG_FILE" 2>&1 &
     BRIDGE_PID=$!
 fi
 
@@ -380,17 +446,20 @@ if [ -x /usr/bin/harbour-tech-web-view ]; then
 fi
 
 if [ -x "$QML_VIEW_BIN" ] && [ -f "${SCRIPT_DIR}/techweb-compositor.qml" ]; then
-    python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "false" "$TITLE" "$URL" << 'PY'
-import json, sys
-src, dst, sock, scale, rscale, bport, is_wa, title, url = sys.argv[1:10]
+    python3 - "${SCRIPT_DIR}/techweb-compositor.qml" "$COMP_QML" "$SOCK_NAME" "$RESOLVED_UI_SCALE" "$RESOLVED_RENDER_SCALE" "$BRIDGE_PORT" "false" "$TITLE" "$URL" "$IS_CHILD_BOOL" "$RESOLVED_UI_LANG" "$UA_MODE" << 'PY'
+import json, re, sys
+src, dst, sock, scale, rscale, bport, is_wa, title, url, is_child, ui_lang, ua_mode = sys.argv[1:13]
 txt = open(src, "r", encoding="utf-8").read()
 txt = txt.replace('socketName: "wayland-techweb"', f'socketName: {json.dumps(sock)}')
 txt = txt.replace('property int uiScale: 3', f'property int uiScale: {int(scale)}')
 txt = txt.replace('property int renderScale: 2', f'property int renderScale: {int(rscale)}')
 txt = txt.replace('property int bridgePort: 19222', f'property int bridgePort: {int(bport)}')
 txt = txt.replace('property bool isWebApp: false', f'property bool isWebApp: {is_wa}')
+txt = txt.replace('property bool isChildProfile: false', f'property bool isChildProfile: {is_child}')
+txt = txt.replace('property string uiLang: "en"', f'property string uiLang: {json.dumps(ui_lang or "en")}')
+txt = txt.replace('property string viewportMode: "mobile"', f'property string viewportMode: {json.dumps(ua_mode or "mobile")}')
 txt = txt.replace('property string initialTitle: "Tech-Web"', f'property string initialTitle: {json.dumps(title or "Tech-Web")}')
-txt = txt.replace('property string initialUrl: "https://duckduckgo.com"', f'property string initialUrl: {json.dumps(url)}')
+txt = re.sub(r'property string initialUrl: "[^"]*"', f'property string initialUrl: {json.dumps(url)}', txt, count=1)
 with open(dst, "w", encoding="utf-8") as f:
     f.write(txt)
 PY
@@ -423,9 +492,9 @@ fi
 run_chromium_once() {
     mode="$1"
     if [ "$UA_MODE" = "mobile" ]; then
-        ua_str="Mozilla/5.0 (Linux; Android 14; SailfishOS; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 TechWeb/0.1"
+        ua_str="Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     else
-        ua_str="Mozilla/5.0 (X11; Linux $(uname -m)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 TechWeb/0.1"
+        ua_str="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     fi
 
     USE_PIVOT=0
@@ -510,10 +579,10 @@ run_chromium_once() {
         target_sock="wayland-0"
     fi
 
-    # Sync Chromium profile Accept-Language and user-selected sensor/permission policies before startup
-    python3 - "$USER_DATA_HOST" "$RESOLVED_ACCEPT_LANGS" "$SETTINGS_JSON" << 'PY'
+    # Sync Chromium profile Accept-Language, Mobile default zoom (1.30x ~= 385 CSS px), and site permissions
+    python3 - "$USER_DATA_HOST" "$RESOLVED_ACCEPT_LANGS" "$SETTINGS_JSON" "$UA_MODE" << 'PY'
 import json, os, sys
-prof_dir, accept_langs, settings_file = sys.argv[1:4]
+prof_dir, accept_langs, settings_file, ua_mode = sys.argv[1:5]
 def_dir = os.path.join(prof_dir, "Default")
 pref_path = os.path.join(def_dir, "Preferences")
 try:
@@ -572,6 +641,35 @@ try:
     if browser_pref.get("custom_chrome_frame") is not False:
         browser_pref["custom_chrome_frame"] = False
         changed = True
+
+    # In Mobile Mode, set Chromium default zoom to ~1.30x (log_1.2(1.30) = 1.438) so the 500 DIP
+    # kiosk window presents a true ~385 CSS px smartphone viewport right from the first paint!
+    target_zoom_lvl = 1.438 if ua_mode == "mobile" else 0.0
+    part = data.get("partition")
+    if not isinstance(part, dict):
+        part = {}
+        data["partition"] = part
+    dzl = part.get("default_zoom_level")
+    if not isinstance(dzl, dict):
+        dzl = {}
+        part["default_zoom_level"] = dzl
+    if abs(float(dzl.get("x", -999.0)) - target_zoom_lvl) > 0.01:
+        dzl["x"] = target_zoom_lvl
+        changed = True
+
+    # Block external xdg-open protocol prompts for Android app deep-link schemes (TikTok snssdk1233://, intent://, etc.)
+    ph = data.get("protocol_handler")
+    if not isinstance(ph, dict):
+        ph = {}
+        data["protocol_handler"] = ph
+    excl = ph.get("excluded_schemes")
+    if not isinstance(excl, dict):
+        excl = {}
+        ph["excluded_schemes"] = excl
+    for scheme in ("snssdk1233", "tiktok", "musically", "intent", "market"):
+        if excl.get(scheme) is not True:
+            excl[scheme] = True
+            changed = True
 
     if changed or not os.path.isfile(pref_path):
         tmp = pref_path + ".twtmp"

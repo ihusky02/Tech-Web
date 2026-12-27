@@ -42,6 +42,41 @@ ApplicationWindow {
     property bool syncConnected: false
     property string lastSyncText: ""
 
+    // Default Search Engine state (Google listed first)
+    property string searchEngineId: "google"
+    property string searchEngineName: "Google"
+    property string searchEngineHomeUrl: "https://www.google.com"
+    property bool searchEngineConfigured: true
+    property var searchEnginesList: []
+
+    // Parental Control & Active Profile state (configured in Settings -> System -> TechApps -> Tech-Web)
+    property var parentalStatus: ({
+        setupCompleted: true,
+        activeProfile: "adult",
+        isChild: false,
+        pinConfigured: false,
+        unreadBypassCount: 0,
+        tamperDetected: false
+    })
+    property bool _firstRunPrompted: false
+    property bool _parentalLoaded: false
+    property bool _searchLoaded: false
+
+    function maybePromptFirstRun() {
+        if (_firstRunPrompted || !_parentalLoaded || !_searchLoaded) return
+        if (!parentalStatus.setupCompleted) {
+            _firstRunPrompted = true
+            pageStack.push(appWindow.pageUrl("pages/FirstRunProfilePage.qml"), {
+                "searchOnlyMode": false
+            })
+        } else if (!parentalStatus.isChild && !searchEngineConfigured) {
+            _firstRunPrompted = true
+            pageStack.push(appWindow.pageUrl("pages/FirstRunProfilePage.qml"), {
+                "searchOnlyMode": true
+            })
+        }
+    }
+
     // Widevine DRM (L3, Sandboxed, Opt-In) state
     property bool drmInstalling: false
     property int drmProgressPercent: 0
@@ -285,6 +320,26 @@ ApplicationWindow {
                 appWindow.drmInstalling = !!ds.installing
             }
         })
+        callBackend("get_search_engine_status", [], function(se) {
+            if (se && se.ok) {
+                appWindow.searchEngineId = se.engineId || "google"
+                appWindow.searchEngineName = se.name || "Google"
+                appWindow.searchEngineHomeUrl = se.homeUrl || "https://www.google.com"
+                appWindow.searchEngineConfigured = !!se.configured
+                if (se.engines && se.engines.length > 0) {
+                    appWindow.searchEnginesList = se.engines
+                }
+            }
+            appWindow._searchLoaded = true
+            appWindow.maybePromptFirstRun()
+        })
+        callBackend("get_parental_status", [], function(ps) {
+            if (ps && ps.ok) {
+                appWindow.parentalStatus = ps
+            }
+            appWindow._parentalLoaded = true
+            appWindow.maybePromptFirstRun()
+        })
     }
 
     function startDrmInstall() {
@@ -327,7 +382,7 @@ ApplicationWindow {
             return
         }
         toastMessage(trFmt("launching_app", { name: title || "Tech-Web" }))
-        callBackend("launch_url", [url || "https://duckduckgo.com", webappId || "", title || "Tech-Web", ua || ""], function(res) {
+        callBackend("launch_url", [url || appWindow.searchEngineHomeUrl || "https://www.google.com", webappId || "", title || "Tech-Web", ua || ""], function(res) {
             if (res && !res.ok) {
                 toastMessage(res.error || "Launch failed")
             } else {

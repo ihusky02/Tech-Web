@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # techweb-entry.sh - Single-Window Sailfish OS entrypoint for Tech-Web
 #
-# When the Chromium engine is installed, opens (or raises) the single Tech-Web browser window
-# directly so browsing never spawns a second window. Settings & Updates remain one tap away
-# inside the bottom drawer. Prefers user runtime updates in ~/.local/share/harbour-tech-web/runtime/.
+# On first launch (before profile setup is completed), opens the Silica UI so the user can choose
+# Adult or Child profile. Once configured, opens (or raises) the active profile directly.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -14,7 +13,44 @@ LOG_FILE="${DATA_DIR}/engine_last.log"
 
 mkdir -p "$DATA_DIR"
 
-if [ "${1:-}" = "--settings" ] || [ "${1:-}" = "--updates" ] || [ ! -x "${ROOTFS}/usr/bin/chromium" ]; then
+# Inspect parental policy & search engine setup: require first-run wizard if not completed yet
+eval "$(python3 - "$DATA_DIR" << 'PY' 2>/dev/null || printf 'SETUP_DONE=false\nACTIVE_PROFILE=default\nSEARCH_CONFIGURED=false\n'
+import json, os, shlex, sys
+data_dir = sys.argv[1]
+pol_path = os.path.join(data_dir, "parental_policy.json")
+set_path = os.path.join(data_dir, "settings.json")
+setup_done = False
+prof = "default"
+if os.path.isfile(pol_path):
+    try:
+        data = json.load(open(pol_path, "r", encoding="utf-8"))
+        setup_done = bool(data.get("setupCompleted", False))
+        if data.get("activeProfile") == "child":
+            prof = "child"
+    except Exception:
+        setup_done = False
+search_configured = False
+if os.path.isfile(set_path):
+    try:
+        sdata = json.load(open(set_path, "r", encoding="utf-8"))
+        if isinstance(sdata, dict):
+            search_configured = bool(sdata.get("searchEngineConfigured", False)) or bool(sdata.get("searchEngine"))
+    except Exception:
+        search_configured = False
+print(f"SETUP_DONE={'true' if setup_done else 'false'}")
+print(f"ACTIVE_PROFILE={shlex.quote(prof)}")
+print(f"SEARCH_CONFIGURED={'true' if search_configured else 'false'}")
+PY
+)"
+
+NEED_FIRST_RUN="false"
+if [ "$SETUP_DONE" != "true" ]; then
+    NEED_FIRST_RUN="true"
+elif [ "$ACTIVE_PROFILE" != "child" ] && [ "$SEARCH_CONFIGURED" != "true" ]; then
+    NEED_FIRST_RUN="true"
+fi
+
+if [ "${1:-}" = "--settings" ] || [ "${1:-}" = "--updates" ] || [ ! -x "${ROOTFS}/usr/bin/chromium" ] || [ "$NEED_FIRST_RUN" = "true" ]; then
     if [ "${1:-}" = "--updates" ]; then
         printf "updates\n" > "${DATA_DIR}/.start_page" 2>/dev/null || true
     fi
@@ -29,7 +65,7 @@ fi
 
 URL="${1:-}"
 if [ -n "$URL" ]; then
-    exec sh "$LAUNCHER" --url "$URL" >>"$LOG_FILE" 2>&1
+    exec sh "$LAUNCHER" --profile "$ACTIVE_PROFILE" --url "$URL" >>"$LOG_FILE" 2>&1
 else
-    exec sh "$LAUNCHER" >>"$LOG_FILE" 2>&1
+    exec sh "$LAUNCHER" --profile "$ACTIVE_PROFILE" >>"$LOG_FILE" 2>&1
 fi

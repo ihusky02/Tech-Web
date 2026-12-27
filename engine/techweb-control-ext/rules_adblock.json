@@ -48,5 +48,7 @@
   { "id": 47, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||gde.pl^", "domainType": "thirdParty" } },
   { "id": 48, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adserver.pl^", "domainType": "thirdParty" } },
   { "id": 49, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||indexww.com^", "domainType": "thirdParty" } },
-  { "id": 50, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||33across.com^", "domainType": "thirdParty" } }
+  { "id": 50, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||33across.com^", "domainType": "thirdParty" } },
+  { "id": 51, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||snssdk1233.onelink.me^" } },
+  { "id": 52, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||tiktok.onelink.me^" } }
 ]

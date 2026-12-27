@@ -387,6 +387,8 @@
     }
     if (!el) return;
     if (cmd.action === "text") {
+      const bs = Math.min(128, Math.max(0, Number(cmd.backspaces || 0) | 0));
+      for (let i = 0; i < bs; i++) sendBackspaceTo(el);
       if (cmd.text) insertTextInto(el, cmd.text);
       if (cmd.enter) sendEnterTo(el, !!cmd.blurAfter);
     } else if (cmd.action === "key") {
@@ -928,4 +930,157 @@
       window.addEventListener("popstate", () => scheduleScan(600));
     })();
   }
+
+  // Long-press on webpage or link -> trigger native Tech-Web Page Actions (Copy / Add to Bookmarks)
+  try {
+    if (window === window.top) {
+      let lpTimer = null;
+      let lpStartX = 0;
+      let lpStartY = 0;
+      let lpFiredAt = 0;
+
+      function cancelLongPress() {
+        if (lpTimer) {
+          clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+      }
+
+      function findTargetLink(node) {
+        let cur = node;
+        for (let depth = 0; cur && depth < 8; depth++) {
+          if (cur.tagName && cur.tagName.toUpperCase() === "A" && cur.href) {
+            const href = String(cur.href || "").trim();
+            if (/^https?:\/\//i.test(href)) return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+
+      window.addEventListener("touchstart", (ev) => {
+        cancelLongPress();
+        if (!ev.touches || ev.touches.length !== 1) return;
+        const target = ev.target;
+        if (isEditable(target)) return;
+        const t = ev.touches[0];
+        lpStartX = t.clientX;
+        lpStartY = t.clientY;
+        lpTimer = setTimeout(() => {
+          lpTimer = null;
+          const selText = (window.getSelection ? String(window.getSelection() || "").trim() : "");
+          if (selText.length > 0) return;
+          const linkEl = findTargetLink(target);
+          const url = linkEl ? String(linkEl.href || "").trim() : String(location.href || "").trim();
+          if (!/^https?:\/\//i.test(url)) return;
+          let title = "";
+          if (linkEl) {
+            title = String(linkEl.innerText || linkEl.getAttribute("aria-label") || linkEl.title || "").replace(/\s+/g, " ").trim();
+          }
+          if (!title) {
+            title = String(document.title || "").replace(/\s+/g, " ").trim();
+          }
+          lpFiredAt = Date.now();
+          try {
+            chrome.runtime.sendMessage({
+              type: "longpress_action",
+              url: url.slice(0, 1000),
+              title: title.slice(0, 120),
+              isLink: !!linkEl
+            }).catch(() => {});
+          } catch (e) {}
+        }, 520);
+      }, { capture: true, passive: true });
+
+      window.addEventListener("touchmove", (ev) => {
+        if (!lpTimer || !ev.touches || !ev.touches.length) return;
+        const t = ev.touches[0];
+        if (Math.abs(t.clientX - lpStartX) > 14 || Math.abs(t.clientY - lpStartY) > 14) {
+          cancelLongPress();
+        }
+      }, { capture: true, passive: true });
+
+      window.addEventListener("touchend", cancelLongPress, { capture: true, passive: true });
+      window.addEventListener("touchcancel", cancelLongPress, { capture: true, passive: true });
+      window.addEventListener("scroll", cancelLongPress, { capture: true, passive: true });
+
+      window.addEventListener("contextmenu", (ev) => {
+        if (Date.now() - lpFiredAt < 700) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }, true);
+
+      window.addEventListener("click", (ev) => {
+        if (Date.now() - lpFiredAt < 450) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }, true);
+    }
+  } catch (e) {}
+
+  // TikTok in-browser search & login helper: block onelink.me / app-store / intent hijacks & keep UI inside viewport
+  try {
+    if (window === window.top && /(?:^|\.)tiktok\.com$/i.test(String(location.hostname || ""))) {
+      const APP_TRAP_RE = /^(?:intent|snssdk\d*|tiktok|musically|market):\/\/|play\.google\.com\/store\/apps\/details\?.*id=com\.zhiliaoapp|tiktok\.com\/download(?:-link)?|\.onelink\.me\//i;
+
+      function resolveTrapDest(href, txt) {
+        try {
+          if (/\.onelink\.me\//i.test(href)) {
+            const parsed = new URL(href);
+            const afDp = parsed.searchParams.get("af_dp") || "";
+            let kw = parsed.searchParams.get("keyword") || parsed.searchParams.get("search_keyword") || "";
+            if (afDp && afDp.indexOf("?") >= 0) {
+              const dp = new URLSearchParams(afDp.slice(afDp.indexOf("?") + 1));
+              if (!kw) kw = dp.get("keyword") || dp.get("search_keyword") || "";
+            }
+            if (kw) return "https://www.tiktok.com/search?q=" + encodeURIComponent(kw);
+            if (/search/i.test(afDp)) return "https://www.tiktok.com/search";
+          }
+        } catch (e) {}
+        if (/log\s*in|sign\s*in|zaloguj|konto|account|profile/i.test(txt) || /login|auth/i.test(href)) {
+          return "https://www.tiktok.com/login/phone-or-email/email";
+        }
+        return "";
+      }
+
+      function ensureMobileViewportMeta() {
+        try {
+          let meta = document.querySelector('meta[name="viewport"]');
+          const desired = "width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover";
+          if (!meta && document.head) {
+            meta = document.createElement("meta");
+            meta.name = "viewport";
+            meta.content = desired;
+            document.head.appendChild(meta);
+          } else if (meta && !/width=device-width/i.test(meta.content || "")) {
+            meta.content = desired;
+          }
+        } catch (e) {}
+      }
+
+      document.addEventListener("DOMContentLoaded", ensureMobileViewportMeta, { once: true });
+      ensureMobileViewportMeta();
+
+      window.addEventListener("click", (ev) => {
+        const el = ev.target && ev.target.closest ? ev.target.closest("a, button") : null;
+        if (!el) return;
+        const href = String(el.getAttribute("href") || el.href || "");
+        const txt = String(el.innerText || el.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (href && APP_TRAP_RE.test(href)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const dest = resolveTrapDest(href, txt);
+          if (dest) location.href = dest;
+          return;
+        }
+        // On TikTok mobile, tapping "Open TikTok" / "Get app" tries to open external xdg-open handler
+        if (/^(?:open\s+tiktok|otwórz\s+w\s+aplikacji|pobierz\s+aplikację|get\s+app)$/i.test(txt)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }, true);
+    }
+  } catch (e) {}
 })();

@@ -330,15 +330,70 @@ def read_validated_otp() -> Optional[Dict[str, Any]]:
     return None
 
 
+_SEARCH_MOD: Any = None
+_BOOKMARKS_MOD: Any = None
+
+
+def _load_bookmarks_store():
+    global _BOOKMARKS_MOD
+    if _BOOKMARKS_MOD is not None:
+        return _BOOKMARKS_MOD
+    here = Path(__file__).resolve().parent
+    candidates = [
+        Path.home() / ".local" / "share" / "harbour-tech-web" / "runtime" / "python" / "bookmarks_store.py",
+        Path("/usr/share/harbour-tech-web/python/bookmarks_store.py"),
+        here.parent / "python" / "bookmarks_store.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("techweb_bookmarks_store", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _BOOKMARKS_MOD = mod
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def _load_search_engines():
+    global _SEARCH_MOD
+    if _SEARCH_MOD is not None:
+        return _SEARCH_MOD
+    here = Path(__file__).resolve().parent
+    candidates = [
+        Path.home() / ".local" / "share" / "harbour-tech-web" / "runtime" / "python" / "search_engines.py",
+        Path("/usr/share/harbour-tech-web/python/search_engines.py"),
+        here.parent / "python" / "search_engines.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("techweb_search_engines", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _SEARCH_MOD = mod
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
 def _normalize_url(raw: str) -> str:
+    se = _load_search_engines()
+    if se is not None:
+        return se.normalize_url(raw)
     s = (raw or "").strip()
     if not s:
-        return "https://duckduckgo.com"
+        return "https://www.google.com"
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", s):
         return s
     if " " not in s and "." in s:
         return "https://" + s
-    return "https://duckduckgo.com/?q=" + urllib.parse.quote_plus(s)
+    return "https://www.google.com/search?q=" + urllib.parse.quote_plus(s)
 
 
 class ControlState:
@@ -368,6 +423,11 @@ class ControlState:
         self._otp_cached: Dict[str, Any] = {"ok": True, "hasOtp": False, "code": "", "sender": ""}
         self._cal_cached: Dict[str, Any] = {"ok": True, "hasEvent": False, "title": "", "sub": "", "raw": None}
         self._upd_cached: Dict[str, Any] = {"ok": True, "hasUpdate": False, "currentVersion": "", "latestVersion": "", "channel": "stable"}
+        self._lp_cached: Dict[str, Any] = {"ok": True, "seq": 0, "url": "", "title": "", "isLink": False}
+        self._im_available: bool = False
+        self._im_area: Dict[str, Any] = {"visible": False, "x": 0, "y": 0, "width": 0, "height": 0}
+        self._im_seq: int = 0
+        self._im_events: List[Dict[str, Any]] = []
         threading.Thread(target=self._otp_watcher_loop, daemon=True).start()
         threading.Thread(target=self._update_check_worker, daemon=True).start()
 
@@ -502,7 +562,52 @@ class ControlState:
                     "sub": str(self._cal_cached.get("sub") or ""),
                 },
                 "update": dict(self._upd_cached),
+                "longpress": dict(self._lp_cached),
+                "im": {
+                    "ok": True,
+                    "available": self._im_available,
+                    "visible": bool(self._im_area.get("visible")),
+                    "height": int(self._im_area.get("height") or 0),
+                    "events": list(self._im_events),
+                },
             }
+
+    def set_im_available(self, avail: bool) -> None:
+        with self.lock:
+            self._im_available = bool(avail)
+            self._notify_ui_locked()
+
+    def update_im_area(self, x: int, y: int, w: int, h: int) -> None:
+        with self.lock:
+            self._im_area = {"visible": h > 0, "x": x, "y": y, "width": w, "height": h}
+            self._notify_ui_locked()
+
+    def push_im_event(self, ev: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock:
+            self._im_seq += 1
+            item = dict(ev)
+            item["seq"] = self._im_seq
+            self._im_events.append(item)
+            if len(self._im_events) > 48:
+                self._im_events = self._im_events[-48:]
+            self._notify_ui_locked()
+            return item
+
+    def push_longpress(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        url = _clean_single(data.get("url") or "", 1000)
+        title = _clean_single(data.get("title") or "", 120)
+        is_link = bool(data.get("isLink"))
+        with self.lock:
+            nxt = int(self._lp_cached.get("seq") or 0) + 1
+            self._lp_cached = {
+                "ok": True,
+                "seq": nxt,
+                "url": url,
+                "title": title,
+                "isLink": is_link,
+            }
+            self._notify_ui_locked()
+            return dict(self._lp_cached)
 
     def update_calendar_event(self, data: Dict[str, Any]) -> None:
         with self.lock:
@@ -720,7 +825,144 @@ def _load_sailfish_sensors():
     return None
 
 
-def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any = None):
+def _load_parental_core():
+    here = Path(__file__).resolve().parent
+    candidates = [
+        Path.home() / ".local" / "share" / "harbour-tech-web" / "runtime" / "python" / "parental_core.py",
+        Path("/usr/share/harbour-tech-web/python/parental_core.py"),
+        here.parent / "python" / "parental_core.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("techweb_parental_core", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def _open_techapps_settings_window() -> Dict[str, Any]:
+    env = _sailfish_session_env()
+    try:
+        if shutil.which("dbus-send"):
+            res = subprocess.run(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--type=method_call",
+                    "--dest=com.jolla.settings",
+                    "/com/jolla/settings/ui",
+                    "com.jolla.settings.ui.showPage",
+                    "string:system_settings/system/techapps",
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if res.returncode == 0:
+                return {"ok": True, "transport": "dbus"}
+        if shutil.which("jolla-settings"):
+            subprocess.Popen(
+                ["jolla-settings"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"ok": True, "transport": "jolla-settings"}
+        return {"ok": False, "error": "settings_unavailable"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _schedule_profile_relaunch(profile_slug: str) -> None:
+    """Spawn a detached delayed relaunch of techweb-launch.sh for the newly selected profile."""
+    safe_prof = "child" if profile_slug == "child" else "default"
+    data_dir = Path.home() / ".local" / "share" / "harbour-tech-web"
+    candidates = [
+        data_dir / "runtime" / "engine" / "techweb-launch.sh",
+        Path(__file__).resolve().parent / "techweb-launch.sh",
+        Path("/usr/share/harbour-tech-web/engine/techweb-launch.sh"),
+    ]
+    launcher = next((p for p in candidates if p.is_file()), None)
+    if launcher is None:
+        return
+    env = _sailfish_session_env()
+    try:
+        subprocess.Popen(
+            ["/bin/sh", "-c", 'sleep 1.0; exec sh "$1" --profile "$2"', "_", str(launcher), safe_prof],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _load_maliit_im(ctrl: ControlState, power: RendererPowerManager):
+    try:
+        mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "techweb-maliit-im.py")
+        if not os.path.isfile(mod_path):
+            return None
+        spec = importlib.util.spec_from_file_location("techweb_maliit_im", mod_path)
+        if not spec or not spec.loader:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        bridge_ref: List[Any] = [None]
+
+        def _on_text(bs: int, txt: str) -> None:
+            b = bridge_ref[0]
+            if b is not None and b.active_target == "web":
+                power.wake_renderers()
+                ctrl.push_command({"action": "text", "backspaces": bs, "text": txt, "enter": False})
+            else:
+                ctrl.push_im_event({"op": "text", "backspaces": bs, "text": txt})
+
+        def _on_key(key: str) -> None:
+            b = bridge_ref[0]
+            if b is not None and b.active_target == "web":
+                power.wake_renderers()
+                if key == "Enter":
+                    b.hide()
+                    ctrl.push_command({"action": "key", "key": "Enter", "blurAfter": True})
+                    ctrl.update_focus({"focused": False, "placeholder": "", "isPassword": False})
+                    ctrl.push_im_event({"op": "hide"})
+                else:
+                    ctrl.push_command({"action": "key", "key": key, "blurAfter": False})
+            else:
+                ctrl.push_im_event({"op": "key", "key": key})
+
+        def _on_area(x: int, y: int, w: int, h: int) -> None:
+            ctrl.update_im_area(x, y, w, h)
+
+        def _on_hide() -> None:
+            ctrl.update_im_area(0, 0, 0, 0)
+            ctrl.update_focus({"focused": False, "placeholder": "", "isPassword": False})
+            ctrl.push_im_event({"op": "hide"})
+
+        inst = mod.SailfishMaliitBridge(
+            on_text=_on_text,
+            on_key=_on_key,
+            on_area=_on_area,
+            on_hide=_on_hide,
+        )
+        bridge_ref[0] = inst
+        ctrl.set_im_available(inst.available)
+        return inst
+    except Exception:
+        return None
+
+
+def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any = None, parental: Any = None, maliit: Any = None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -776,15 +1018,44 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 cmds = ctrl.poll_commands(timeout=15.0)
                 self._send_json({"ok": True, "commands": cmds})
             elif path == "/bookmarks":
-                bm_path = os.path.expanduser("~/.local/share/harbour-tech-web/bookmarks.json")
-                bms = []
-                if os.path.isfile(bm_path):
-                    try:
-                        with open(bm_path, "r", encoding="utf-8") as f:
-                            bms = json.load(f)
-                    except Exception:
-                        bms = []
-                self._send_json({"ok": True, "bookmarks": bms})
+                bs = _load_bookmarks_store()
+                is_child_prof = parental is not None and parental.get_active_chromium_profile() == "child"
+                if bs is not None:
+                    if is_child_prof:
+                        self._send_json(bs.get_bookmarks_tree(child_bookmarks=parental.ensure_child_bookmarks()))
+                    else:
+                        self._send_json(bs.get_bookmarks_tree())
+                else:
+                    bms = []
+                    if is_child_prof:
+                        bms = parental.ensure_child_bookmarks()
+                    else:
+                        bm_path = os.path.expanduser("~/.local/share/harbour-tech-web/bookmarks.json")
+                        if os.path.isfile(bm_path):
+                            try:
+                                with open(bm_path, "r", encoding="utf-8") as f:
+                                    bms = json.load(f)
+                            except Exception:
+                                bms = []
+                    self._send_json({"ok": True, "readOnly": is_child_prof, "folders": [], "bookmarks": bms, "rootBookmarks": bms, "folderBookmarks": {}})
+            elif path == "/im/status":
+                if maliit is not None:
+                    st = maliit.get_status()
+                    st["ok"] = True
+                    self._send_json(st)
+                else:
+                    self._send_json({"ok": True, "available": False, "visible": False, "height": 0})
+            elif path == "/search-engine":
+                se = _load_search_engines()
+                if se is not None:
+                    self._send_json(se.get_configured_search_engine())
+                else:
+                    self._send_json({"ok": True, "engineId": "google", "name": "Google", "homeUrl": "https://www.google.com"})
+            elif path == "/parental/status":
+                if parental is not None:
+                    self._send_json(parental.get_status())
+                else:
+                    self._send_json({"ok": True, "isChild": False, "pinConfigured": False})
             elif path == "/sensors/status":
                 if sensors is not None:
                     self._send_json(sensors.get_status())
@@ -821,6 +1092,53 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
             elif path == "/ext/calendar":
                 ctrl.update_calendar_event(body)
                 self._send_json({"ok": True})
+            elif path == "/ext/longpress":
+                ctrl.push_longpress(body)
+                self._send_json({"ok": True})
+            elif path == "/ext/visit":
+                if parental is not None:
+                    res = parental.record_visit(
+                        str(body.get("url") or ""),
+                        title=str(body.get("title") or ""),
+                        status=str(body.get("status") or "allowed"),
+                        reason=str(body.get("reason") or ""),
+                    )
+                    self._send_json(res)
+                else:
+                    self._send_json({"ok": True, "logged": False})
+            elif path == "/ext/bypass":
+                if parental is not None:
+                    res = parental.record_bypass_attempt(
+                        str(body.get("context") or "bypass"),
+                        details=str(body.get("details") or ""),
+                    )
+                    self._send_json(res)
+                else:
+                    self._send_json({"ok": True, "recorded": False})
+            elif path == "/parental/verify-pin":
+                if parental is None:
+                    self._send_json({"ok": False, "error": "parental_unavailable"}, 503)
+                else:
+                    res = parental.verify_pin(
+                        str(body.get("pin") or ""),
+                        context=str(body.get("context") or "compositor_pin"),
+                    )
+                    self._send_json(res)
+            elif path == "/parental/switch":
+                if parental is None:
+                    self._send_json({"ok": False, "error": "parental_unavailable"}, 503)
+                else:
+                    target = str(body.get("target") or "adult")
+                    pin = str(body.get("pin") or "")
+                    ctx = str(body.get("context") or ("compositor_switch_to_adult" if target == "adult" else "compositor_switch_to_child"))
+                    res = parental.switch_profile(target, pin=pin, context=ctx, terminate_old_session=False)
+                    if res.get("ok"):
+                        res["restartRequired"] = True
+                        if body.get("relaunch", True):
+                            _schedule_profile_relaunch(str(res.get("chromiumProfile") or "default"))
+                    self._send_json(res)
+            elif path == "/open-techapps":
+                self._send_json(_open_techapps_settings_window())
             elif path == "/calendar/send-detected":
                 raw_ev = ctrl.pop_calendar_event()
                 if not raw_ev:
@@ -840,7 +1158,15 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 self._send_json(dispatch_to_tech_calendar(draft))
             elif path == "/navigate":
                 power.wake_renderers()
-                ctrl.push_command({"action": "navigate", "url": _normalize_url(str(body.get("url") or ""))})
+                nav_url = _normalize_url(str(body.get("url") or ""))
+                if parental is not None:
+                    pst = parental.get_status()
+                    if pst.get("isChild") and pst.get("blockInternalPages") and parental.is_internal_bypass_url(nav_url):
+                        parental.record_bypass_attempt("internal_page", details=nav_url)
+                        parental.record_visit(nav_url, title="Blocked internal page", status="blocked", reason="internal_url_blocked")
+                        self._send_json({"ok": False, "blocked": True, "reason": "internal_url_blocked"})
+                        return
+                ctrl.push_command({"action": "navigate", "url": nav_url})
                 self._send_json({"ok": True})
             elif path == "/open-app":
                 power.wake_renderers()
@@ -858,10 +1184,30 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 power.wake_renderers()
                 ctrl.push_command({"action": "reload"})
                 self._send_json({"ok": True})
+            elif path == "/im/show":
+                if maliit is None:
+                    self._send_json({"ok": False, "available": False})
+                else:
+                    res = maliit.show(
+                        target=str(body.get("target") or "qml"),
+                        mode=str(body.get("mode") or "text"),
+                        surrounding_text=str(body.get("text") or ""),
+                    )
+                    ctrl.set_im_available(maliit.available)
+                    self._send_json(res)
+            elif path == "/im/hide":
+                if maliit is not None:
+                    res = maliit.hide()
+                    ctrl.update_im_area(0, 0, 0, 0)
+                    self._send_json(res)
+                else:
+                    ctrl.update_im_area(0, 0, 0, 0)
+                    self._send_json({"ok": True, "available": False})
             elif path == "/text":
                 power.wake_renderers()
                 ctrl.push_command({
                     "action": "text",
+                    "backspaces": int(body.get("backspaces") or 0),
                     "text": str(body.get("text") or ""),
                     "enter": bool(body.get("enter")),
                 })
@@ -889,10 +1235,45 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 self._send_json(power.sleep_renderers())
             elif path == "/power/wake":
                 self._send_json(power.wake_renderers())
+            elif path == "/viewport-mode":
+                mode = "desktop" if str(body.get("mode") or "").strip().lower() == "desktop" else "mobile"
+                data_dir = Path.home() / ".local" / "share" / "harbour-tech-web"
+                s_path = data_dir / "settings.json"
+                try:
+                    cur_s = json.loads(s_path.read_text(encoding="utf-8")) if s_path.is_file() else {}
+                    if not isinstance(cur_s, dict):
+                        cur_s = {}
+                    cur_s["defaultUa"] = mode
+                    s_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_s = s_path.with_suffix(".json.tmp")
+                    tmp_s.write_text(json.dumps(cur_s, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(str(tmp_s), str(s_path))
+                except Exception:
+                    pass
+                power.wake_renderers()
+                ctrl.push_command({"action": "viewport_mode", "mode": mode, "reload": bool(body.get("reload", True))})
+                self._send_json({"ok": True, "mode": mode})
             elif path == "/update/channel":
+                if parental is not None and parental.get_status().get("isChild"):
+                    self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)
+                    return
                 ch = str(body.get("channel") or "stable")
                 self._send_json(ctrl.set_update_channel(ch))
             elif path in ("/open-settings", "/open-updates"):
+                if parental is not None and parental.get_status().get("isChild"):
+                    if path == "/open-updates":
+                        self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)
+                        return
+                    # In Child mode, open unified TechApps settings (PIN-locked) unless guardian PIN supplied
+                    pin = str(body.get("pin") or "")
+                    if pin:
+                        ver = parental.verify_pin(pin, context="compositor_open_settings")
+                        if not ver.get("ok"):
+                            self._send_json(ver, 403)
+                            return
+                    else:
+                        self._send_json(_open_techapps_settings_window())
+                        return
                 try:
                     env = _sailfish_session_env()
                     if path == "/open-updates":
@@ -926,8 +1307,60 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 _unlink_otp_safely()
                 ctrl.clear_otp_cache()
                 self._send_json({"ok": True})
+            elif path == "/bookmarks/add":
+                if parental is not None and parental.get_active_chromium_profile() == "child":
+                    self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)
+                    return
+                bs = _load_bookmarks_store()
+                if bs is None:
+                    self._send_json({"ok": False, "error": "bookmarks_store_unavailable"}, 503)
+                    return
+                res = bs.add_bookmark(
+                    str(body.get("title") or ""),
+                    str(body.get("url") or ""),
+                    folder=str(body.get("folder") or ""),
+                )
+                self._send_json(res)
+            elif path == "/bookmarks/delete":
+                if parental is not None and parental.get_active_chromium_profile() == "child":
+                    self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)
+                    return
+                bs = _load_bookmarks_store()
+                if bs is None:
+                    self._send_json({"ok": False, "error": "bookmarks_store_unavailable"}, 503)
+                    return
+                self._send_json(bs.delete_bookmark(str(body.get("id") or "")))
+            elif path == "/bookmarks/move":
+                if parental is not None and parental.get_active_chromium_profile() == "child":
+                    self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)
+                    return
+                bs = _load_bookmarks_store()
+                if bs is None:
+                    self._send_json({"ok": False, "error": "bookmarks_store_unavailable"}, 503)
+                    return
+                self._send_json(bs.move_bookmark(str(body.get("id") or ""), folder=str(body.get("folder") or "")))
+            elif path == "/bookmarks/folder/create":
+                if parental is not None and parental.get_active_chromium_profile() == "child":
+                    self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)
+                    return
+                bs = _load_bookmarks_store()
+                if bs is None:
+                    self._send_json({"ok": False, "error": "bookmarks_store_unavailable"}, 503)
+                    return
+                self._send_json(bs.create_folder(str(body.get("name") or "")))
+            elif path == "/bookmarks/folder/delete":
+                if parental is not None and parental.get_active_chromium_profile() == "child":
+                    self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)
+                    return
+                bs = _load_bookmarks_store()
+                if bs is None:
+                    self._send_json({"ok": False, "error": "bookmarks_store_unavailable"}, 503)
+                    return
+                key = str(body.get("id") or body.get("name") or "")
+                self._send_json(bs.delete_folder(key))
             elif path == "/newtab":
-                ctrl.push_command({"action": "newtab", "url": _normalize_url(str(body.get("url") or "https://duckduckgo.com"))})
+                raw_new_url = str(body.get("url") or "").strip()
+                ctrl.push_command({"action": "newtab", "url": _normalize_url(raw_new_url)})
                 self._send_json({"ok": True})
             elif path == "/switchtab":
                 ctrl.push_command({"action": "switchtab", "id": str(body.get("id") or "")})
@@ -955,13 +1388,19 @@ def main() -> None:
     ctrl = ControlState(init_url, init_title)
     power = RendererPowerManager()
     sensors = _load_sailfish_sensors()
+    parental = _load_parental_core()
+    maliit = _load_maliit_im(ctrl, power)
     atexit.register(power.wake_renderers)
     if sensors is not None:
         atexit.register(sensors.close)
+    if maliit is not None:
+        atexit.register(maliit.close)
 
     def _on_sig(_signum, _frame):
         try:
             power.wake_renderers()
+            if maliit is not None:
+                maliit.close()
             if sensors is not None:
                 sensors.close()
         finally:
@@ -970,7 +1409,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
-    srv = _ReusableThreadingHTTPServer(("127.0.0.1", bridge_port), make_handler(ctrl, power, sensors))
+    srv = _ReusableThreadingHTTPServer(("127.0.0.1", bridge_port), make_handler(ctrl, power, sensors, parental, maliit))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
