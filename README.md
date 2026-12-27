@@ -33,6 +33,7 @@ Built exclusively for Sailfish OS, **Tech-Web** (`harbour-tech-web`) is a modern
 - **End-to-End Encrypted Google Drive Sync + Chrome MV3 Companion:** Combines a local **AES-256-GCM + PBKDF2-SHA256** (600,000 iterations, OWASP-compliant, backward-compatible with legacy 250k vaults) encrypted password vault and bookmark store with a Manifest V3 Chrome extension in [`chrome-extension/`](chrome-extension/) syncing via your private Google Drive `appDataFolder`, plus Chrome CSV password import.
 - **GitHub Releases Auto-Updater (Stable & Alpha Channels):** Checks `ihusky02/Tech-Web` (or `ihusky02/Tech-Web-alpha` when opted into the Alpha channel) for new version tags, verifies SHA-256 checksums, and atomically updates the QML, Python, and engine scripts without root.
 - **Unified Sailfish OS Settings (`Settings → System → TechApps`):** Automatically deploys the shared, pluggable **TechApps** System Settings hub (complete with a custom Ambience-aware Sailfish Silica microchip icon) and registers Tech-Web's dedicated settings page for GPU mode, UI scaling, User-Agent, Widevine DRM, default site permissions, and update channel.
+- **Complete Clean Uninstaller ([`uninstall.sh`](uninstall.sh)):** One-command clean removal of all Tech-Web system files, TechApps plugin, generated WebApp shortcuts, profiles, password vault, Chromium engine, and cache, with an optional `--keep-data` mode.
 
 ## Unified Sailfish OS Settings (`Settings → System → TechApps`)
 
@@ -64,6 +65,24 @@ sh install.sh defaultuser@192.168.2.15
 *(Always use `defaultuser@` — or `nemo@` on older upgraded devices — rather than `root@`, because Sailfish OS disables direct root password SSH login by default. The installer automatically elevates with `devel-su` on the device.)*
 
 3. Open **Tech-Web** from the Sailfish OS App Grid and tap **Install Chromium engine**.
+
+## Complete Uninstall (`uninstall.sh`)
+
+Every installation includes a built-in clean uninstaller ([`uninstall.sh`](uninstall.sh)) installed to `/usr/share/harbour-tech-web/uninstall.sh`. By default it stops running Tech-Web processes and removes **everything** — system files, launcher symlink, desktop entries, icons, the TechApps Settings plugin (plus the shared TechApps hub if no other TechApps remain), generated WebApp shortcuts (`~/.local/share/applications/techweb-app-*.desktop`), and all per-user profiles, bookmarks, encrypted password vault, Parental Control database, Chromium engine, Widevine CDM, config, and cache.
+
+> **Note:** Tech-Music and Tech-Tok share Tech-Web's Chromium engine directory (`~/.local/share/harbour-tech-web/engine`). Pass `--keep-data` if you want to remove only Tech-Web's system files while keeping profiles and the shared Chromium engine intact.
+
+```bash
+# Complete clean uninstall directly on Sailfish OS (removes app + all user data/profiles/engine/cache):
+devel-su sh /usr/share/harbour-tech-web/uninstall.sh
+
+# Or from the cloned repository (local or remote over SSH):
+devel-su sh uninstall.sh
+sh uninstall.sh defaultuser@192.168.2.15
+
+# Remove only system files while keeping profiles, bookmarks, and the Chromium engine:
+devel-su sh /usr/share/harbour-tech-web/uninstall.sh --keep-data
+```
 
 ## Chrome Sync Companion Extension
 
