@@ -1019,4 +1019,68 @@
       }, true);
     }
   } catch (e) {}
+
+  // TikTok in-browser search & login helper: block onelink.me / app-store / intent hijacks & keep UI inside viewport
+  try {
+    if (window === window.top && /(?:^|\.)tiktok\.com$/i.test(String(location.hostname || ""))) {
+      const APP_TRAP_RE = /^(?:intent|snssdk\d*|tiktok|musically|market):\/\/|play\.google\.com\/store\/apps\/details\?.*id=com\.zhiliaoapp|tiktok\.com\/download(?:-link)?|\.onelink\.me\//i;
+
+      function resolveTrapDest(href, txt) {
+        try {
+          if (/\.onelink\.me\//i.test(href)) {
+            const parsed = new URL(href);
+            const afDp = parsed.searchParams.get("af_dp") || "";
+            let kw = parsed.searchParams.get("keyword") || parsed.searchParams.get("search_keyword") || "";
+            if (afDp && afDp.indexOf("?") >= 0) {
+              const dp = new URLSearchParams(afDp.slice(afDp.indexOf("?") + 1));
+              if (!kw) kw = dp.get("keyword") || dp.get("search_keyword") || "";
+            }
+            if (kw) return "https://www.tiktok.com/search?q=" + encodeURIComponent(kw);
+            if (/search/i.test(afDp)) return "https://www.tiktok.com/search";
+          }
+        } catch (e) {}
+        if (/log\s*in|sign\s*in|zaloguj|konto|account|profile/i.test(txt) || /login|auth/i.test(href)) {
+          return "https://www.tiktok.com/login/phone-or-email/email";
+        }
+        return "";
+      }
+
+      function ensureMobileViewportMeta() {
+        try {
+          let meta = document.querySelector('meta[name="viewport"]');
+          const desired = "width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover";
+          if (!meta && document.head) {
+            meta = document.createElement("meta");
+            meta.name = "viewport";
+            meta.content = desired;
+            document.head.appendChild(meta);
+          } else if (meta && !/width=device-width/i.test(meta.content || "")) {
+            meta.content = desired;
+          }
+        } catch (e) {}
+      }
+
+      document.addEventListener("DOMContentLoaded", ensureMobileViewportMeta, { once: true });
+      ensureMobileViewportMeta();
+
+      window.addEventListener("click", (ev) => {
+        const el = ev.target && ev.target.closest ? ev.target.closest("a, button") : null;
+        if (!el) return;
+        const href = String(el.getAttribute("href") || el.href || "");
+        const txt = String(el.innerText || el.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (href && APP_TRAP_RE.test(href)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const dest = resolveTrapDest(href, txt);
+          if (dest) location.href = dest;
+          return;
+        }
+        // On TikTok mobile, tapping "Open TikTok" / "Get app" tries to open external xdg-open handler
+        if (/^(?:open\s+tiktok|otwórz\s+w\s+aplikacji|pobierz\s+aplikację|get\s+app)$/i.test(txt)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }, true);
+    }
+  } catch (e) {}
 })();

@@ -1235,6 +1235,24 @@ def make_handler(ctrl: ControlState, power: RendererPowerManager, sensors: Any =
                 self._send_json(power.sleep_renderers())
             elif path == "/power/wake":
                 self._send_json(power.wake_renderers())
+            elif path == "/viewport-mode":
+                mode = "desktop" if str(body.get("mode") or "").strip().lower() == "desktop" else "mobile"
+                data_dir = Path.home() / ".local" / "share" / "harbour-tech-web"
+                s_path = data_dir / "settings.json"
+                try:
+                    cur_s = json.loads(s_path.read_text(encoding="utf-8")) if s_path.is_file() else {}
+                    if not isinstance(cur_s, dict):
+                        cur_s = {}
+                    cur_s["defaultUa"] = mode
+                    s_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_s = s_path.with_suffix(".json.tmp")
+                    tmp_s.write_text(json.dumps(cur_s, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(str(tmp_s), str(s_path))
+                except Exception:
+                    pass
+                power.wake_renderers()
+                ctrl.push_command({"action": "viewport_mode", "mode": mode, "reload": bool(body.get("reload", True))})
+                self._send_json({"ok": True, "mode": mode})
             elif path == "/update/channel":
                 if parental is not None and parental.get_status().get("isChild"):
                     self._send_json({"ok": False, "error": "child_mode_restricted"}, 403)

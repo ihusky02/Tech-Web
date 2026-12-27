@@ -16,6 +16,7 @@ WaylandCompositor {
     property bool isWebApp: false
     property bool isChildProfile: false
     property string uiLang: "en"
+    property string viewportMode: "mobile"
     property string initialTitle: "Tech-Web"
     property string initialUrl: "https://www.google.com"
 
@@ -700,6 +701,16 @@ WaylandCompositor {
         drawerOpen = false
         updateBannerDismissed = true
         bridgeRequest("POST", "/open-updates", {}, null)
+    }
+
+    function setViewportMode(targetMode) {
+        var next = (targetMode === "desktop") ? "desktop" : "mobile"
+        compositor.viewportMode = next
+        compositor.drawerOpen = false
+        bridgeRequest("POST", "/viewport-mode", { "mode": next, "reload": true }, null)
+        showQuickToast(next === "mobile"
+            ? compositor.t("📱 Tryb mobilny (385px)", "📱 Mobile mode (385px)")
+            : compositor.t("🖥 Tryb komputerowy", "🖥 Desktop mode"))
     }
 
     function setUpdateChannel(ch) {
@@ -1387,6 +1398,61 @@ WaylandCompositor {
                                 id: bmEntryMa
                                 anchors.fill: parent
                                 onClicked: compositor.openBookmarksManager()
+                            }
+                        }
+
+                        // One-tap Mobile <-> Desktop Mode Toggle (true mobile UA + Client Hints + 385px CSS zoom)
+                        Rectangle {
+                            width: drawerCol.width
+                            height: 46 * hostWin.s
+                            radius: 12 * hostWin.s
+                            color: vpToggleMa.pressed ? "#1b3457" : "#13223a"
+                            border.color: compositor.viewportMode === "mobile" ? "#00e5ff" : "#3a5580"
+                            border.width: Math.max(1, Math.round(hostWin.s * 0.5))
+
+                            Text {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 12 * hostWin.s
+                                anchors.right: vpPill.left
+                                anchors.rightMargin: 8 * hostWin.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: compositor.viewportMode === "mobile"
+                                      ? compositor.t("📱  Tryb mobilny", "📱  Mobile mode", "📱  Mobilmodus", "📱  Mode mobile", "📱  Modo móvil")
+                                      : compositor.t("🖥  Tryb komputerowy", "🖥  Desktop mode", "🖥  Desktop-Modus", "🖥  Mode ordinateur", "🖥  Modo escritorio")
+                                color: "#e6f1ff"
+                                font.pixelSize: 13 * hostWin.s
+                                font.bold: true
+                                elide: Text.ElideRight
+                            }
+
+                            Rectangle {
+                                id: vpPill
+                                anchors.right: parent.right
+                                anchors.rightMargin: 10 * hostWin.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: vpPillLbl.implicitWidth + 18 * hostWin.s
+                                height: 26 * hostWin.s
+                                radius: 13 * hostWin.s
+                                color: compositor.viewportMode === "mobile" ? "#0f334a" : "#1e2e4a"
+                                border.color: compositor.viewportMode === "mobile" ? "#00e5ff" : "#5a79a8"
+                                border.width: Math.max(1, Math.round(hostWin.s * 0.4))
+
+                                Text {
+                                    id: vpPillLbl
+                                    anchors.centerIn: parent
+                                    text: compositor.viewportMode === "mobile"
+                                          ? compositor.t("WŁĄCZONY", "ON")
+                                          : compositor.t("DESKTOP", "DESKTOP")
+                                    color: compositor.viewportMode === "mobile" ? "#00e5ff" : "#cfe4ff"
+                                    font.pixelSize: 10 * hostWin.s
+                                    font.bold: true
+                                }
+                            }
+
+                            MouseArea {
+                                id: vpToggleMa
+                                anchors.fill: parent
+                                onClicked: compositor.setViewportMode(compositor.viewportMode === "mobile" ? "desktop" : "mobile")
                             }
                         }
                     }
